@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_storico_temp_marketing_id_contratto ON public.storico_temp (marketing_id, contratto);

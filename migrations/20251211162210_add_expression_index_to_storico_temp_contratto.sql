@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_storico_temp_contratto_lower_trim ON public.storico_temp (TRIM(LOWER(contratto)));
