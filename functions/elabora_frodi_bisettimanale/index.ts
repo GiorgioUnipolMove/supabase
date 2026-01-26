@@ -2,7 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 // Import moduli
-import { trovaCsvPiuRecente, leggiDaGCS } from "./gcs.ts";
+import { trovaCsvPerCanale, leggiDaGCS } from "./gcs.ts";
 import { filtraCSVBisettimanale } from "./csv.ts";
 import { salvaInSupabaseStorage, salvaLogDB } from "./supabase.ts";
 import { inviaEmailResend, extractDateRangeFromFilename } from "./email.ts";
@@ -67,7 +67,8 @@ serve(async (req) => {
   // Leggi parametri dal body
   const { isCron, skipEmail } = await parseRequestBody(req);
 
-  let inputFile = "";
+  let inputFileWeb = "";
+  let inputFileApp = "";
 
   const log = {
     timestamp,
@@ -80,7 +81,7 @@ serve(async (req) => {
   };
 
   try {
-    console.log("🚀 INIZIO ELABORAZIONE BI-SETTIMANALE");
+    console.log("🚀 INIZIO ELABORAZIONE BI-SETTIMANALE (WEB + APP)");
     console.log(`🔧 Config: Soglia >= ${N_MINIMO + 1} contratti (ultimi 7 giorni)`);
     if (skipEmail) {
       console.log("ℹ️ Modalità TEST: Email disabilitata (skip_email=true)");
@@ -88,24 +89,89 @@ serve(async (req) => {
     console.log(`📡 Request type: ${isCron ? "CRON" : "MANUAL TEST"}`);
 
     // ============================================
-    // STEP 1: Ricerca file CSV più recente
+    // STEP 1: Ricerca file CSV per entrambi i canali
     // ============================================
-    console.log(`\n[1/5] Ricerca file...`);
-    inputFile = await trovaCsvPiuRecente(gcsBucket, gcsKeyJson);
-    log.file_input = inputFile;
+    console.log(`\n[1/5] Ricerca file WEB e APP...`);
+    inputFileWeb = await trovaCsvPerCanale(gcsBucket, gcsKeyJson, 'web') || "";
+    inputFileApp = await trovaCsvPerCanale(gcsBucket, gcsKeyJson, 'app') || "";
+
+    if (!inputFileWeb && !inputFileApp) {
+      throw new Error("Nessun file CSV trovato per WEB o APP. Assicurati che i file inizino con 'input_7days_web_' o 'input_7days_app_'");
+    }
+
+    const inputFiles: string[] = [];
+    if (inputFileWeb) inputFiles.push(inputFileWeb);
+    if (inputFileApp) inputFiles.push(inputFileApp);
+    log.file_input = inputFiles.join(" | ");
+
+    console.log(`✓ File trovati: ${inputFiles.length}`);
+    if (inputFileWeb) console.log(`  - WEB: ${inputFileWeb}`);
+    if (inputFileApp) console.log(`  - APP: ${inputFileApp}`);
 
     // ============================================
     // STEP 2: Lettura file da GCS
     // ============================================
     console.log(`[2/5] Lettura file...`);
-    const contenutoCsv = await leggiDaGCS(gcsBucket, inputFile, gcsKeyJson);
+    let contenutoCsvWeb = "";
+    let contenutoCsvApp = "";
+
+    if (inputFileWeb) {
+      contenutoCsvWeb = await leggiDaGCS(gcsBucket, inputFileWeb, gcsKeyJson);
+    }
+    if (inputFileApp) {
+      contenutoCsvApp = await leggiDaGCS(gcsBucket, inputFileApp, gcsKeyJson);
+    }
 
     // ============================================
-    // STEP 3: Filtraggio (>= 3 contratti, con campi geo)
+    // STEP 3: Filtraggio (>= 3 contratti, con campi geo) per ogni canale
     // ============================================
     console.log(`[3/5] Filtraggio (NO deduplicazione)...`);
-    const filteredResult = filtraCSVBisettimanale(contenutoCsv, N_MINIMO);
-    const stats = filteredResult.stats;
+
+    // Stats per canale
+    let statsWeb = { idValidi: 0, righeElaborate: 0 };
+    let statsApp = { idValidi: 0, righeElaborate: 0 };
+    let combinedContent = "";
+    let headerSet = false;
+
+    // Elabora WEB
+    if (contenutoCsvWeb) {
+      console.log(`\n📊 Elaborazione WEB...`);
+      const filteredWeb = filtraCSVBisettimanale(contenutoCsvWeb, N_MINIMO, 'web');
+      statsWeb = filteredWeb.stats;
+
+      if (filteredWeb.stats.righeElaborate > 0) {
+        const webLines = filteredWeb.contenuto.split("\n");
+        combinedContent = webLines.join("\n"); // Include header con colonna Canale
+        headerSet = true;
+      }
+    }
+
+    // Elabora APP
+    if (contenutoCsvApp) {
+      console.log(`\n📊 Elaborazione APP...`);
+      const filteredApp = filtraCSVBisettimanale(contenutoCsvApp, N_MINIMO, 'app');
+      statsApp = filteredApp.stats;
+
+      if (filteredApp.stats.righeElaborate > 0) {
+        const appLines = filteredApp.contenuto.split("\n");
+        if (headerSet) {
+          // Skip header (prima riga) se già presente
+          combinedContent += "\n" + appLines.slice(1).join("\n");
+        } else {
+          combinedContent = appLines.join("\n");
+          headerSet = true;
+        }
+      }
+    }
+
+    // Stats combinate con dettaglio per canale
+    const stats = {
+      idValidi: statsWeb.idValidi + statsApp.idValidi,
+      righeElaborate: statsWeb.righeElaborate + statsApp.righeElaborate,
+      web: statsWeb,
+      app: statsApp
+    };
+    const filteredResult = { contenuto: combinedContent, stats };
 
     if (emailRecipients.length === 0) {
       throw new Error("EMAIL_RECIPIENTS non configurato");
@@ -115,7 +181,9 @@ serve(async (req) => {
     // STEP 4: Estrazione date range dal filename
     // ============================================
     console.log(`[4/5] Estrazione date dal filename...`);
-    const dateRange = extractDateRangeFromFilename(inputFile);
+    // Usa il primo file disponibile per estrarre il date range
+    const filePerDate = inputFileWeb || inputFileApp;
+    const dateRange = extractDateRangeFromFilename(filePerDate);
     console.log(`✓ Date range: "${dateRange}"`);
 
     // ============================================
@@ -233,9 +301,17 @@ serve(async (req) => {
       return new Response(
         JSON.stringify({
           status: "success",
-          file_input: inputFile,
+          file_input_web: inputFileWeb || null,
+          file_input_app: inputFileApp || null,
           file_output: outputFile,
-          stats,
+          stats: {
+            totale: {
+              idValidi: stats.idValidi,
+              righeElaborate: stats.righeElaborate
+            },
+            web: stats.web,
+            app: stats.app
+          },
           file_url: fileUrl,
           elapsed_ms: elapsed,
           date_range: dateRange,

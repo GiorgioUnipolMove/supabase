@@ -89,6 +89,45 @@
     throw error;
   }
 }
+
+/**
+ * Trova il file CSV più recente per un canale specifico (web o app)
+ */ export async function trovaCsvPerCanale(bucket: string, gcsKeyJson: string, canale: 'web' | 'app'): Promise<string | null> {
+  try {
+    const prefisso = `input_7days_${canale}_`;
+    console.log(`📁 Ricerca file CSV ${canale.toUpperCase()} nel bucket: ${bucket} (prefisso: ${prefisso})`);
+    const token = await getGCSAccessToken(gcsKeyJson);
+    const url = `https://storage.googleapis.com/storage/v1/b/${bucket}/o?pageSize=1000`;
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+    if (!response.ok) {
+      throw new Error(`GCS error ${response.status}`);
+    }
+    const data = await response.json();
+    if (!data.items || data.items.length === 0) {
+      console.log(`⚠️ Nessun file nel bucket per canale ${canale}`);
+      return null;
+    }
+    const csvFiles = data.items.filter((item: { name: string; updated: string })=>
+      item.name.toLowerCase().endsWith(".csv") &&
+      item.name.startsWith(prefisso) &&
+      !item.name.startsWith("output_")
+    ).sort((a: { updated: string }, b: { updated: string })=>new Date(b.updated).getTime() - new Date(a.updated).getTime());
+    if (csvFiles.length === 0) {
+      console.log(`⚠️ Nessun file CSV trovato per canale ${canale} (cercato prefisso: ${prefisso})`);
+      return null;
+    }
+    const file = csvFiles[0].name;
+    console.log(`✓ File ${canale.toUpperCase()} trovato: ${file}`);
+    return file;
+  } catch (error) {
+    console.error(`❌ Errore ricerca file ${canale}:`, error);
+    throw error;
+  }
+}
 /**
  * Legge file da GCS
  */ export async function leggiDaGCS(bucket, fileName, gcsKeyJson) {

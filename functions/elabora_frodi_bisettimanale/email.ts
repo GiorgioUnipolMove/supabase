@@ -117,14 +117,31 @@ Team Digital Channels`;
     } else {
       // ⚠️ SOSPETTI RILEVATI
       console.log(`⚠️ ${stats.idValidi} ID sospetti rilevati`);
+
+      // Costruisci dettaglio per canale se disponibile
+      let dettaglioCanali = "";
+      if (stats.web || stats.app) {
+        dettaglioCanali = "\n\nDETTAGLIO PER CANALE:";
+        if (stats.web && (stats.web.idValidi > 0 || stats.web.righeElaborate > 0)) {
+          dettaglioCanali += `\n🌐 WEB:
+   - ID sospetti: ${stats.web.idValidi}
+   - Contratti: ${stats.web.righeElaborate}`;
+        }
+        if (stats.app && (stats.app.idValidi > 0 || stats.app.righeElaborate > 0)) {
+          dettaglioCanali += `\n📲 APP:
+   - ID sospetti: ${stats.app.idValidi}
+   - Contratti: ${stats.app.righeElaborate}`;
+        }
+      }
+
       corpo = `Ciao,
 
 trovate allegato il file con l'estrazione degli ultimi ID e contratti sospetti rilevati.${periodoText}
 
-📊 STATISTICHE ELABORAZIONE:
+📊 STATISTICHE ELABORAZIONE (TOTALE):
 - ID sospetti rilevati: ${stats.idValidi}
 - Possibili Contratti fraudolenti: ${stats.righeElaborate}
-- File: ${fileOutput}
+- File: ${fileOutput}${dettaglioCanali}
 
 Cordiali saluti,
 Team Digital Channels`;

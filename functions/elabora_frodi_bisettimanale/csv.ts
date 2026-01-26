@@ -54,12 +54,14 @@ interface FiltroResult {
 /**
  * Filtra CSV per bi-settimanale (7 giorni, >= 3 contratti)
  * Include campi geografici nell'output
+ * @param canale - Se specificato, aggiunge colonna "Canale" con valore 'web' o 'app'
  */
 export function filtraCSVBisettimanale(
   contenutoCsv: string,
-  nMinimo: number = 2 // Soglia: > 2 significa >= 3
+  nMinimo: number = 2, // Soglia: > 2 significa >= 3
+  canale?: 'web' | 'app'
 ): FiltroResult {
-  console.log("🔍 Filtraggio CSV BI-SETTIMANALE (7 giorni, NO dedup)...");
+  console.log(`🔍 Filtraggio CSV BI-SETTIMANALE (7 giorni, NO dedup)${canale ? ` - Canale: ${canale.toUpperCase()}` : ''}...`);
 
   const righe = contenutoCsv.trim().split("\n");
   console.log(`📊 Righe totali: ${righe.length}`);
@@ -77,14 +79,18 @@ export function filtraCSVBisettimanale(
   for (const col of header) {
     const colLower = col.toLowerCase();
 
-    // Marketing ID
-    if (colLower.includes("marketing cloud id") || colLower.includes("evar101")) {
+    // Marketing ID - WEB: "Marketing Cloud ID" o "eVar101"
+    //               APP: "Experience Cloud ID (ECID)" o "eVar25"
+    if (colLower.includes("marketing cloud id") || colLower.includes("evar101") ||
+        colLower.includes("experience cloud id") || colLower.includes("ecid") || colLower.includes("evar25")) {
       colMarketingId = col;
     }
 
-    // Contratto
+    // Contratto - WEB: "Telepedaggio Contratto" o "eVar186"
+    //             APP: "Order ID" o "eVar17"
     if ((colLower.includes("telepedaggio") && colLower.includes("contratto")) ||
-        colLower.includes("evar186")) {
+        colLower.includes("evar186") ||
+        colLower.includes("order id") || colLower.includes("evar17")) {
       colContratto = col;
     }
 
@@ -123,8 +129,15 @@ export function filtraCSVBisettimanale(
 
   // Mappa: marketingId -> Set di contratti
   const idContratti = new Map<string, Set<string>>();
-  // Mappa: marketingId -> array di righe CSV
-  const righePerID = new Map<string, string[]>();
+  // Mappa: marketingId -> array di righe normalizzate (oggetti con valori estratti)
+  interface RigaNormalizzata {
+    marketingId: string;
+    contratto: string;
+    countries: string;
+    states: string;
+    cities: string;
+  }
+  const righePerID = new Map<string, RigaNormalizzata[]>();
 
   // FASE 1: Raggruppa per marketing ID
   for (let i = 1; i < righe.length; i++) {
@@ -133,6 +146,9 @@ export function filtraCSVBisettimanale(
     const row = parseCSVLine(righe[i]);
     const marketingId = row[idxMarketingId]?.trim() || "";
     const contratto = row[idxContratto]?.trim() || "";
+    const countries = idxCountries >= 0 ? (row[idxCountries]?.trim() || "") : "";
+    const states = idxStates >= 0 ? (row[idxStates]?.trim() || "") : "";
+    const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
 
     if (marketingId && contratto) {
       if (!idContratti.has(marketingId)) {
@@ -141,7 +157,7 @@ export function filtraCSVBisettimanale(
       }
 
       idContratti.get(marketingId)!.add(contratto);
-      righePerID.get(marketingId)!.push(righe[i]);
+      righePerID.get(marketingId)!.push({ marketingId, contratto, countries, states, cities });
     }
   }
 
@@ -166,11 +182,32 @@ export function filtraCSVBisettimanale(
     }
   }
 
-  // FASE 3: Costruisci output (con header originale)
-  const righeOutput = [headerLine];
+  // FASE 3: Costruisci output con header normalizzati (formato WEB)
+  // Header standard: Marketing Cloud ID, Telepedaggio Contratto, Canale (se specificato), Countries, States, Cities
+  const headerStandard = canale
+    ? `"Marketing Cloud ID","Telepedaggio Contratto","Canale","GeoSegmentation Countries","GeoSegmentation States","Cities"`
+    : `"Marketing Cloud ID","Telepedaggio Contratto","GeoSegmentation Countries","GeoSegmentation States","Cities"`;
+
+  const righeOutput = [headerStandard];
 
   for (const marketingId of idValidi) {
-    righeOutput.push(...(righePerID.get(marketingId) || []));
+    const righeMarketingId = righePerID.get(marketingId) || [];
+    for (const riga of righeMarketingId) {
+      // Escape valori per CSV (aggiungi virgolette e raddoppia eventuali virgolette interne)
+      const escapeCSV = (val: string) => `"${val.replace(/"/g, '""')}"`;
+      // Normalizza contratto: sempre UPPERCASE
+      const contrattoNormalizzato = riga.contratto.toUpperCase();
+
+      if (canale) {
+        righeOutput.push(
+          `${escapeCSV(riga.marketingId)},${escapeCSV(contrattoNormalizzato)},${escapeCSV(canale)},${escapeCSV(riga.countries)},${escapeCSV(riga.states)},${escapeCSV(riga.cities)}`
+        );
+      } else {
+        righeOutput.push(
+          `${escapeCSV(riga.marketingId)},${escapeCSV(contrattoNormalizzato)},${escapeCSV(riga.countries)},${escapeCSV(riga.states)},${escapeCSV(riga.cities)}`
+        );
+      }
+    }
   }
 
   return {
