@@ -24,7 +24,8 @@ export async function inviaEmailLookup(
   fileSizeMB: string,
   resendApiKey: string,
   emailSender: string,
-  fileContent?: Uint8Array
+  fileContent?: Uint8Array,
+  periodoStorico: string = "Dati storici disponibili"
 ): Promise<boolean> {
   try {
     const fileSizeNum = parseFloat(fileSizeMB);
@@ -46,81 +47,81 @@ export async function inviaEmailLookup(
     });
 
     if (stats.righeElaborate === 0) {
-      // Nessun contratto trovato
       console.log("ℹ️ Nessun contratto trovato per i Device ID forniti");
 
       subject = `Lookup Contratti per Device ID - Nessun Risultato (${today})`;
       corpo = `Ciao,
 
-il lookup dei contratti per Device ID è stato completato in data ${today}.
+la ricerca dei contratti associati ai Device ID forniti è stata completata in data ${today}.
 
-📊 RIEPILOGO RICERCA:
-- Device ID cercati: ${stats.deviceIds.toLocaleString()}
+📋 DETTAGLIO RICERCA:
+- Periodo dati analizzato: ${periodoStorico}
+- Device ID ricercati: ${stats.deviceIds.toLocaleString()}
 - Contratti trovati: 0
+- Canali analizzati: Web + App
 
-Nessun contratto trovato per i Device ID forniti.
+Nessun contratto trovato per i Device ID forniti nel periodo indicato.
 
 Possibili cause:
-• I Device ID non sono presenti nei dati storici
-• I Device ID non hanno associazioni con contratti nel periodo analizzato
+• I Device ID non sono presenti nei dati storici del periodo analizzato
+• I Device ID non hanno contratti associati nei canali Web o App
 
 Per qualsiasi chiarimento resto a disposizione.
 
 Cordiali saluti,
 Team Digital Channels`;
     } else {
-      // Risultati trovati
       const isZip = fileOutput.toLowerCase().endsWith(".zip");
       const fileType = isZip ? "ZIP (contiene CSV)" : "CSV";
 
-      subject = `Lookup Contratti per Device ID - ${stats.righeElaborate.toLocaleString()} risultati (${today})`;
+      subject = `Lookup Contratti per Device ID - ${stats.righeElaborate.toLocaleString()} contratti trovati (${today})`;
 
       if (useAttachment) {
-        // Email con allegato
         corpo = `Ciao,
 
-il lookup dei contratti per Device ID è stato completato in data ${today}.
+la ricerca dei contratti associati ai Device ID forniti è stata completata in data ${today}.
+Trovi in allegato il file con tutti i risultati.
 
-Trovate in allegato il file con i risultati.
-
-📊 RIEPILOGO RICERCA:
-- Device ID cercati: ${stats.deviceIds.toLocaleString()}
-- Righe trovate: ${stats.righeElaborate.toLocaleString()}
+📋 DETTAGLIO RICERCA:
+- Periodo dati analizzato: ${periodoStorico}
+- Device ID ricercati: ${stats.deviceIds.toLocaleString()}
+- Contratti trovati: ${stats.righeElaborate.toLocaleString()}
+- Canali analizzati: Web + App
 - Dimensione file: ${fileSizeMB} MB
-- Formato: ${fileType}
 
-Il file include le seguenti informazioni per ogni corrispondenza trovata:
+Colonne presenti nel file:
 • Device ID
-• Codice Contratto
-• Paese, Regione, Città
-• Canale (Web / Mobile App)
+• Contratto
+• Paese, Provincia, Città
+• Canale (Web / App)
 
 Per qualsiasi chiarimento resto a disposizione.
 
 Cordiali saluti,
 Team Digital Channels`;
       } else {
-        // Email con link download
         corpo = `Ciao,
 
-il lookup dei contratti per Device ID è stato completato in data ${today}.
+la ricerca dei contratti associati ai Device ID forniti è stata completata in data ${today}.
+Il file con i risultati è disponibile al seguente link:
 
-📥 Download Risultati (${fileType}):
+📥 Download File (${fileType}):
 ${fileUrl}
 
-📊 RIEPILOGO RICERCA:
-- Device ID cercati: ${stats.deviceIds.toLocaleString()}
-- Righe trovate: ${stats.righeElaborate.toLocaleString()}
+📋 DETTAGLIO RICERCA:
+- Periodo dati analizzato: ${periodoStorico}
+- Device ID ricercati: ${stats.deviceIds.toLocaleString()}
+- Contratti trovati: ${stats.righeElaborate.toLocaleString()}
+- Canali analizzati: Web + App
 - Dimensione file: ${fileSizeMB} MB
-- Formato: ${fileType}
 
-Il file include le seguenti informazioni per ogni corrispondenza trovata:
+Colonne presenti nel file:
 • Device ID
-• Codice Contratto
-• Paese, Regione, Città
-• Canale (Web / Mobile App)
+• Contratto
+• Paese, Provincia, Città
+• Canale (Web / App)
 
-Il link resterà valido per 7 giorni dal ricevimento di questa email.
+Il link resterà valido per 7 giorni.
 
 Per qualsiasi chiarimento resto a disposizione.
 

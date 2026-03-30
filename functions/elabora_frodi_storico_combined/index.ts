@@ -631,7 +631,9 @@ async function runFinalAggregation(
           resendApiKey,
           emailSender,
           periodo,
-          sourceLabel
+          sourceLabel,
+          undefined,
+          contractRange
         );
       }
     } else {
@@ -659,7 +661,8 @@ async function runFinalAggregation(
           emailSender,
           periodo,
           sourceLabel,
-          fileContent
+          fileContent,
+          contractRange
         );
         console.log("✓ Email inviata con successo.");
       }

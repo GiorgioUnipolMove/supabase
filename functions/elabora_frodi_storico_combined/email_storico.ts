@@ -21,7 +21,8 @@ export async function inviaEmailStoricoConLink(
   emailSender: string,
   periodoStorico: string = "Gennaio 2024 - Dicembre 2024",
   sourceLabel: string = "Web + App",
-  fileContent?: Uint8Array // Optional: file content for attachment
+  fileContent?: Uint8Array,
+  contractRange: string = "1-2"
 ): Promise<boolean> {
   try {
     const fileSizeNum = parseFloat(fileSizeMB);
@@ -36,43 +37,44 @@ export async function inviaEmailStoricoConLink(
     let corpo: string;
     let subject: string;
 
+    const rangeLabel = contractRange.endsWith('plus')
+      ? `${contractRange.replace('plus', '')}+`
+      : contractRange;
+
     if (stats.idValidi === 0) {
-      // Nessun device trovato
       corpo = `Ciao,
 
-estrazione storica combined completata.${periodoStorico ? `\nPeriodo: ${periodoStorico}` : ""}
+estrazione storica completata.
+Periodo: ${periodoStorico}
 Sorgente: ${sourceLabel}
+Filtro applicato: ${rangeLabel} contratti per device
 
-Nessun device con 1-2 contratti trovato nel periodo analizzato ✅
-
-Tutti i device hanno 3 o più contratti.
+Nessun device trovato con ${rangeLabel} contratti nel periodo analizzato ✅
 
 Cordiali saluti,
 Team Digital Channels`;
 
-      subject = `Estrazione Storica 1-2 Contratti (${sourceLabel}) - Nessun Device Trovato ✅`;
+      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel} contratti) - Nessun Device Trovato ✅`;
     } else {
-      // Device trovati
       const isZip = fileOutput.toLowerCase().endsWith('.zip');
       const fileType = isZip ? 'ZIP (contiene CSV)' : 'CSV';
-      const fileIcon = isZip ? '📦' : '📄';
 
       if (useAttachment) {
-        // Email with attachment
         corpo = `Ciao,
 
-trovate l'estrazione storica combined dei device in allegato.
+in allegato trovi l'estrazione storica dei device con ${rangeLabel} contratti.
 
 📊 STATISTICHE ESTRAZIONE:
+- Periodo analizzato: ${periodoStorico}
 - Sorgente: ${sourceLabel}
+- Filtro contratti: ${rangeLabel} per device
 - Device trovati: ${stats.idValidi.toLocaleString()}
-- Contratti totali: ${stats.righeElaborate.toLocaleString()}
+- Righe totali (contratti): ${stats.righeElaborate.toLocaleString()}
 - Dimensione file: ${fileSizeMB} MB
-- Periodo: ${periodoStorico}
 
-Il file include le seguenti informazioni:
-• Marketing Cloud ID (Device)
-• Codice Contratto
+Colonne presenti nel file:
+• Device ID (Marketing Cloud ID)
+• Contratto
 • Paese, Provincia, Città
 • Canale (Web / App)
 
@@ -81,28 +83,28 @@ Per qualsiasi chiarimento resto a disposizione.
 Cordiali saluti,
 Team Digital Channels`;
       } else {
-        // Email with download link
         corpo = `Ciao,
 
-trovate l'estrazione storica combined dei device al seguente link:
+l'estrazione storica dei device con ${rangeLabel} contratti è disponibile al seguente link:
 
 📥 Download File (${fileType}):
 ${fileUrl}
 
 📊 STATISTICHE ESTRAZIONE:
+- Periodo analizzato: ${periodoStorico}
 - Sorgente: ${sourceLabel}
+- Filtro contratti: ${rangeLabel} per device
 - Device trovati: ${stats.idValidi.toLocaleString()}
-- Contratti totali: ${stats.righeElaborate.toLocaleString()}
+- Righe totali (contratti): ${stats.righeElaborate.toLocaleString()}
 - Dimensione file: ${fileSizeMB} MB
-- Periodo: ${periodoStorico}
 
-Il file include le seguenti informazioni:
-• Marketing Cloud ID (Device)
-• Codice Contratto
+Colonne presenti nel file:
+• Device ID (Marketing Cloud ID)
+• Contratto
 • Paese, Provincia, Città
 • Canale (Web / App)
 
-Il link resterà valido per 7 giorni dal ricevimento di questa email.
+Il link resterà valido per 7 giorni.
 
 Per qualsiasi chiarimento resto a disposizione.
 
@@ -110,7 +112,7 @@ Cordiali saluti,
 Team Digital Channels`;
       }
 
-      subject = `Estrazione Storica Combined Web + App - ${periodoStorico}`;
+      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel} contratti) - ${periodoStorico}`;
     }
 
     // Prepare email payload

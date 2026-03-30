@@ -60,7 +60,7 @@ serve(async (req) => {
     }
 
     try {
-      await runLookupQuery(deviceIds, skip_email || false);
+      await runLookupQuery(deviceIds, skip_email || false, directWebFile || directAppFile);
       return new Response(
         JSON.stringify({ status: "success", message: `Lookup completato per ${deviceIds.length} Device ID` }),
         { status: 200 }
@@ -324,6 +324,7 @@ async function handleChunkProcessing(chunkState: ChunkState, skipEmail: boolean)
         body: {
           skip_import: true,
           deviceIds,
+          webFile,
           skip_email: skipEmail,
         },
       });
@@ -365,8 +366,19 @@ async function handleChunkProcessing(chunkState: ChunkState, skipEmail: boolean)
 // LOOKUP QUERY (query storico_temp per Device ID specifici)
 // =============================================================
 
-async function runLookupQuery(deviceIds: string[], skipEmail: boolean): Promise<void> {
+async function runLookupQuery(deviceIds: string[], skipEmail: boolean, inputFileHint?: string): Promise<void> {
   console.log(`\n--- Query lookup per ${deviceIds.length.toLocaleString()} Device ID ---`);
+
+  // Estrai periodo dal nome del file (es. storico_web_20240101-20261231.zip)
+  let periodoStorico = "Dati storici disponibili";
+  if (inputFileHint) {
+    const dateMatch = inputFileHint.match(/(\d{8})-(\d{8})/);
+    if (dateMatch) {
+      const s = new Date(dateMatch[1].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
+      const e = new Date(dateMatch[2].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'));
+      periodoStorico = `${s.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })} - ${e.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
+    }
+  }
 
   // Recupera la mappa canale dal file JSON salvato in storage
   const deviceCanaleMap = await loadDeviceCanaleMap();
@@ -480,7 +492,9 @@ async function runLookupQuery(deviceIds: string[], skipEmail: boolean): Promise<
         "",
         "0",
         resendApiKey,
-        emailSender
+        emailSender,
+        undefined,
+        periodoStorico
       );
     }
 
@@ -518,7 +532,8 @@ async function runLookupQuery(deviceIds: string[], skipEmail: boolean): Promise<
       finalSizeMB,
       resendApiKey,
       emailSender,
-      fileContent
+      fileContent,
+      periodoStorico
     );
     console.log("✓ Email inviata con successo.");
   }
