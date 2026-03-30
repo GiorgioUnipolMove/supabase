@@ -37,9 +37,14 @@ export async function inviaEmailStoricoConLink(
     let corpo: string;
     let subject: string;
 
-    const rangeLabel = contractRange.endsWith('plus')
-      ? `${contractRange.replace('plus', '')}+`
-      : contractRange;
+    const rangeLabel = (() => {
+      if (contractRange.endsWith('plus')) {
+        return `${contractRange.replace('plus', '')} o più contratti`;
+      }
+      const [min, max] = contractRange.split('-');
+      if (min === max) return `esattamente ${min} contratt${min === '1' ? 'o' : 'i'}`;
+      return `da ${min} a ${max} contratti`;
+    })();
 
     if (stats.idValidi === 0) {
       corpo = `Ciao,
