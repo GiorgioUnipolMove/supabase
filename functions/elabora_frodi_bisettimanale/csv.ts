@@ -4,7 +4,7 @@
  * Differenze rispetto all'originale:
  * - Include campi geografici nell'output (Countries, States, Cities)
  * - NO deduplicazione (ogni estrazione è indipendente)
- * - Soglia fissa >= 3 contratti
+ * - Soglia fissa >= N_MINIMO+1 contratti
  */
 
 export function parseCSVLine(line: string): string[] {
@@ -52,13 +52,13 @@ interface FiltroResult {
 }
 
 /**
- * Filtra CSV per bi-settimanale (7 giorni, >= 3 contratti)
+ * Filtra CSV per bi-settimanale (7 giorni, >= N_MINIMO+1 contratti)
  * Include campi geografici nell'output
  * @param canale - Se specificato, aggiunge colonna "Canale" con valore 'web' o 'app'
  */
 export function filtraCSVBisettimanale(
   contenutoCsv: string,
-  nMinimo: number = 2, // Soglia: > 2 significa >= 3
+  nMinimo: number = 2, // Soglia: > nMinimo significa >= nMinimo+1
   canale?: 'web' | 'app'
 ): FiltroResult {
   console.log(`🔍 Filtraggio CSV BI-SETTIMANALE (7 giorni, NO dedup)${canale ? ` - Canale: ${canale.toUpperCase()}` : ''}...`);
@@ -161,7 +161,7 @@ export function filtraCSVBisettimanale(
     }
   }
 
-  // FASE 2: Filtra ID con > N_MINIMO contratti (>= 3)
+  // FASE 2: Filtra ID con > nMinimo contratti (>= nMinimo+1)
   const idValidi: string[] = [];
 
   for (const [marketingId, contratti] of idContratti.entries()) {

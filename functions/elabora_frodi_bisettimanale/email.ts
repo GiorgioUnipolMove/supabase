@@ -93,7 +93,7 @@ function extractDateRangeFromFilename(filename) {
  * @param resendApiKey - API key Resend
  * @param emailSender - Email mittente
  * @param dateRange - Range date dal filename (es: "27 ottobre - 31 ottobre 2025")
- */ export async function inviaEmailResend(destinatari, stats, fileOutput, fileUrl, resendApiKey, emailSender, dateRange = "") {
+ */ export async function inviaEmailResend(destinatari, stats, fileOutput, fileUrl, resendApiKey, emailSender, dateRange = "", nMinimo = 2) {
   try {
     console.log("📧 Invio email via Resend...");
     let corpo;
@@ -101,12 +101,14 @@ function extractDateRangeFromFilename(filename) {
     let subject;
     // Formatta il periodo se disponibile
     const periodoText = dateRange ? `\nPeriodo: ${dateRange}` : "";
+    const sogliaText = `Soglia applicata: >= ${nMinimo + 1} contratti`;
     if (stats.idValidi === 0) {
       // ✅ NESSUN SOSPETTO
       console.log("✅ Nessun contratto fraudolento rilevato");
       corpo = `Ciao,
 
 analisi completata${periodoText}
+${sogliaText}
 Nessun possibile contratto fraudolento rilevato ✅
 
 Tutto procede regolarmente.
@@ -137,6 +139,7 @@ Team Digital Channels`;
       corpo = `Ciao,
 
 trovate allegato il file con l'estrazione degli ultimi ID e contratti sospetti rilevati.${periodoText}
+${sogliaText}
 
 📊 STATISTICHE ELABORAZIONE (TOTALE):
 - ID sospetti rilevati: ${stats.idValidi}

@@ -1,0 +1,317 @@
+/**
+ * gcs.ts - VERSIONE LOOKUP
+ *
+ * Include funzioni per recuperare file storici e il file lookup CSV da GCS.
+ */
+
+/**
+ * Crea JWT firmato per GCS
+ */
+export async function createSignedJWT(serviceAccount: any) {
+  const header = { alg: "RS256", typ: "JWT" };
+  const now = Math.floor(Date.now() / 1000);
+  const payload = {
+    iss: serviceAccount.client_email,
+    scope: "https://www.googleapis.com/auth/devstorage.read_write",
+    aud: "https://oauth2.googleapis.com/token",
+    exp: now + 3600,
+    iat: now,
+  };
+
+  const encodedHeader = btoa(JSON.stringify(header))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  const encodedPayload = btoa(JSON.stringify(payload))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  const signatureInput = `${encodedHeader}.${encodedPayload}`;
+
+  const privateKeyPem = serviceAccount.private_key;
+  const binaryString = atob(
+    privateKeyPem
+      .replace("-----BEGIN PRIVATE KEY-----", "")
+      .replace("-----END PRIVATE KEY-----", "")
+      .replace(/\n/g, "")
+  );
+
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    bytes.buffer,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(signatureInput)
+  );
+
+  const signatureBase64 = btoa(String.fromCharCode(...new Uint8Array(signature)))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  return `${signatureInput}.${signatureBase64}`;
+}
+
+/**
+ * Ottiene access token da GCS
+ */
+export async function getGCSAccessToken(gcsKeyJson: string): Promise<string> {
+  try {
+    const serviceAccount = JSON.parse(gcsKeyJson);
+    const jwt = await createSignedJWT(serviceAccount);
+
+    const response = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: jwt,
+      }).toString(),
+    });
+
+    const data = await response.json();
+    if (data.error) {
+      throw new Error(`${data.error}: ${data.error_description}`);
+    }
+
+    return data.access_token;
+  } catch (error) {
+    console.error("❌ Errore autenticazione GCS:", error);
+    throw error;
+  }
+}
+
+/**
+ * Legge file da GCS
+ */
+export async function leggiDaGCS(
+  bucket: string,
+  fileName: string,
+  gcsKeyJson: string
+): Promise<string> {
+  try {
+    console.log(`📖 Lettura file: ${fileName}`);
+
+    const token = await getGCSAccessToken(gcsKeyJson);
+    const url = `https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(
+      fileName
+    )}?alt=media`;
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!response.ok) {
+      throw new Error(`GCS error ${response.status}`);
+    }
+
+    const text = await response.text();
+    console.log(`✓ File letto: ${text.length} caratteri`);
+
+    return text;
+  } catch (error) {
+    console.error("❌ Errore lettura:", error);
+    throw error;
+  }
+}
+
+/**
+ * Cerca file storico (CSV o ZIP) con fallback intelligente
+ * @param bucket - GCS bucket name
+ * @param gcsKeyJson - GCS service account JSON
+ * @param source - Optional source filter: 'web' or 'mobile_app'
+ */
+export async function trovaFileStorico(
+  bucket: string,
+  gcsKeyJson: string,
+  source?: 'web' | 'mobile_app'
+): Promise<{ tipo: "csv" | "zip"; file: string }> {
+  try {
+    console.log(`📁 Ricerca file STORICO nel bucket: ${bucket}`);
+    if (source) {
+      console.log(`🎯 Filtro per source: ${source}`);
+    }
+    console.log(`ℹ️ Priorità: CSV → ZIP`);
+
+    const token = await getGCSAccessToken(gcsKeyJson);
+    const url = `https://storage.googleapis.com/storage/v1/b/${bucket}/o?pageSize=1000`;
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!response.ok) {
+      throw new Error(`GCS error ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    if (!data.items || data.items.length === 0) {
+      throw new Error("Nessun file nel bucket");
+    }
+
+    // Helper function to check if filename matches source
+    const matchesSource = (filename: string): boolean => {
+      if (!source) return true; // No filter, accept all
+      const hasApp = filename.toLowerCase().includes('app') || filename.toLowerCase().includes('_app_');
+      return source === 'mobile_app' ? hasApp : !hasApp;
+    };
+
+    // 1. PRIORITÀ: Cerca file CSV con "STORICO"
+    const csvFiles = data.items
+      .filter(
+        (item: any) =>
+          item.name.toLowerCase().endsWith(".csv") &&
+          !item.name.startsWith("output_") &&
+          item.name.toUpperCase().includes("STORICO") &&
+          matchesSource(item.name)
+      )
+      .sort(
+        (a: any, b: any) =>
+          new Date(b.updated).getTime() - new Date(a.updated).getTime()
+      );
+
+    if (csvFiles.length > 0) {
+      const file = csvFiles[0].name;
+      console.log(`✓ File CSV STORICO trovato (più recente): ${file}`);
+      return { tipo: "csv", file };
+    }
+
+    // 2. FALLBACK: Cerca file ZIP con "STORICO"
+    console.log(`⚠️ Nessun CSV trovato, cerco file ZIP...`);
+
+    const zipFiles = data.items
+      .filter(
+        (item: any) =>
+          item.name.toLowerCase().endsWith(".zip") &&
+          item.name.toUpperCase().includes("STORICO") &&
+          matchesSource(item.name)
+      )
+      .sort(
+        (a: any, b: any) =>
+          new Date(b.updated).getTime() - new Date(a.updated).getTime()
+      );
+
+    if (zipFiles.length > 0) {
+      const file = zipFiles[0].name;
+      console.log(`✓ File ZIP STORICO trovato (più recente): ${file}`);
+      console.log(`ℹ️ Il file verrà scompattato automaticamente`);
+      return { tipo: "zip", file };
+    }
+
+    // 3. Nessun file trovato
+    const sourceMsg = source ? ` per source '${source}'` : '';
+    throw new Error(
+      `Nessun file STORICO trovato${sourceMsg} (né CSV né ZIP). Assicurati che il file contenga 'STORICO' nel nome${source === 'mobile_app' ? " e 'App'" : source === 'web' ? " (senza 'App')" : ""} (es: input_STORICO${source === 'mobile_app' ? '_App' : ''}_20240101_20241210.csv o .zip)`
+    );
+  } catch (error) {
+    console.error("❌ Errore ricerca file:", error);
+    throw error;
+  }
+}
+
+/**
+ * Trova file lookup nel bucket GCS (file con "lookup" nel nome, estensione .csv)
+ */
+export async function trovaFileLookup(
+  bucket: string,
+  gcsKeyJson: string
+): Promise<string> {
+  try {
+    console.log(`📁 Ricerca file LOOKUP nel bucket: ${bucket}`);
+
+    const token = await getGCSAccessToken(gcsKeyJson);
+    const url = `https://storage.googleapis.com/storage/v1/b/${bucket}/o?pageSize=1000`;
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!response.ok) {
+      throw new Error(`GCS error ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    if (!data.items || data.items.length === 0) {
+      throw new Error("Nessun file nel bucket");
+    }
+
+    // Cerca file CSV con "lookup" nel nome (case insensitive)
+    const lookupFiles = data.items
+      .filter(
+        (item: any) =>
+          item.name.toLowerCase().endsWith(".csv") &&
+          item.name.toLowerCase().includes("lookup")
+      )
+      .sort(
+        (a: any, b: any) =>
+          new Date(b.updated).getTime() - new Date(a.updated).getTime()
+      );
+
+    if (lookupFiles.length === 0) {
+      throw new Error(
+        `Nessun file lookup trovato nel bucket '${bucket}'. Assicurati che esista un file CSV con 'lookup' nel nome (es: lookup_device_ids.csv).`
+      );
+    }
+
+    const file = lookupFiles[0].name;
+    console.log(`✓ File lookup trovato (più recente): ${file}`);
+
+    if (lookupFiles.length > 1) {
+      console.log(`ℹ️ Trovati ${lookupFiles.length} file lookup, uso il più recente: ${file}`);
+    }
+
+    return file;
+  } catch (error) {
+    console.error("❌ Errore ricerca file lookup:", error);
+    throw error;
+  }
+}
+
+/**
+ * Scarica file da GCS (bytes)
+ */
+export async function scaricaFileBinario(
+  bucket: string,
+  fileName: string,
+  gcsKeyJson: string
+): Promise<Uint8Array> {
+  try {
+    console.log(`📥 Download file: ${fileName}`);
+
+    const token = await getGCSAccessToken(gcsKeyJson);
+    const url = `https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(
+      fileName
+    )}?alt=media`;
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!response.ok) {
+      throw new Error(`GCS download error ${response.status}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    const sizeMB = (arrayBuffer.byteLength / 1024 / 1024).toFixed(2);
+    console.log(`✓ Download completato: ${sizeMB} MB`);
+
+    return new Uint8Array(arrayBuffer);
+  } catch (error) {
+    console.error("❌ Errore download:", error);
+    throw error;
+  }
+}

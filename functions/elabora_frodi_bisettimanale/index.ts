@@ -18,7 +18,7 @@ const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!
   .split(",")
   .filter((e) => e.trim());
 
-// Soglia fissa: >= 3 contratti (quindi nMinimo = 2)
+// Soglia fissa: >= N_MINIMO+1 contratti
 const N_MINIMO = 2;
 
 const supabase = createClient(sbUrl, sbServiceRoleKey);
@@ -55,7 +55,7 @@ async function parseRequestBody(req: Request): Promise<{ isCron: boolean; skipEm
  *
  * Caratteristiche:
  * - Ultimi 7 giorni (gestito da Adobe Analytics nel CSV)
- * - Soglia >= 3 contratti
+ * - Soglia >= N_MINIMO+1 contratti
  * - NO deduplicazione tra lunedì/giovedì
  * - Include campi geografici nell'output
  */
@@ -123,7 +123,7 @@ serve(async (req) => {
     }
 
     // ============================================
-    // STEP 3: Filtraggio (>= 3 contratti, con campi geo) per ogni canale
+    // STEP 3: Filtraggio (>= N_MINIMO+1 contratti, con campi geo) per ogni canale
     // ============================================
     console.log(`[3/5] Filtraggio (NO deduplicazione)...`);
 
@@ -204,7 +204,8 @@ serve(async (req) => {
           "",
           resendApiKey,
           emailSender,
-          dateRange
+          dateRange,
+          N_MINIMO
         );
         console.log("✓ Email inviata");
       } else {
@@ -270,7 +271,8 @@ serve(async (req) => {
         fileUrl,
         resendApiKey,
         emailSender,
-        dateRange
+        dateRange,
+        N_MINIMO
       );
       console.log("✓ Email inviata");
     } else {
