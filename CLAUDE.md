@@ -83,15 +83,21 @@ Output: Email (Resend) + GCS Storage
 - **Runner locale:** `node scripts/run-elabora-frodi-lookup.mjs auto`
 - **Make target:** `make frodi-lookup` oppure `make frodi-lookup-status JOB_ID=...`
 
-### 6. `backfill-frodi-estrazioni` — Script backfill storico 30gg (non edge function)
-- **Frequenza:** On-demand (una tantum per popolare `frodi_estrazioni` dopo la prima deploy)
-- **Sorgente:** Tutti i file `.csv` in GCS non-output, non-storico, aggiornati negli ultimi N giorni
-- **Canali gestiti:** `web` (input_7days_web_*), `app` (input_7days_app_*), `daily` (altri csv)
-- **Insert:** Upsert in `frodi_estrazioni` con `ON CONFLICT DO NOTHING` su `(marketing_id, contratto, canale, extraction_date)`
-- **Parametri CLI:** `--days 30`, `--source web|app|daily|all`, `--dry-run`
-- **Runner locale:** `node scripts/backfill-frodi-estrazioni.mjs --days 30 --source all`
-- **Make target:** `make backfill-estrazioni` oppure `make backfill-estrazioni-dry`
-- **Env runner:** usa `.env.frodi-combined.local` (richiede `SB_URL`, `SB_SERVICE_ROLE_KEY`, `GCS_BUCKET`, `GCS_KEY_JSON`)
+### 6. `backfill_frodi_estrazioni` — Backfill storico 30gg in `frodi_estrazioni`
+- **Frequenza:** On-demand (una tantum per popolare `frodi_estrazioni` dopo la prima deploy, o per ricostruire dopo gap)
+- **Sorgente:** File `input_*.csv` in GCS (esclude `output_`, `lookup_`, `STORICO`), aggiornati negli ultimi N giorni
+- **Canali gestiti:** `web` (input_7days_web_*), `app` (input_7days_app_*), `daily` (altri input_*)
+- **Orchestrazione:** Job-based per piano Supabase Free (`action: start | continue | status`)
+- **Chunking:** 1 file GCS per invocazione, upsert in batch di 500 righe
+- **Insert:** Upsert in `frodi_estrazioni` con `ignoreDuplicates` su `(marketing_id, contratto, canale, extraction_date)`
+- **Stato job:** tabella `frodi_backfill_jobs` (files, current_index, totali, last_error)
+- **Parametri start:** `{ "action": "start", "days": 30, "source": "web|app|daily|all" }`
+- **Parametri continue:** `{ "action": "continue", "job_id": "..." }`
+- **Parametri status:** `{ "action": "status", "job_id": "..." }`
+- **Runner locale:** `node scripts/run-backfill-frodi-estrazioni.mjs auto --days 30 --source all`
+- **Env runner locale:** `.env.frodi-combined.local` con `FRODI_BACKFILL_URL` + `FRODI_BACKFILL_KEY` (fallback su `SB_SERVICE_ROLE_KEY`)
+- **Secrets edge function:** `SB_URL`, `SB_SERVICE_ROLE_KEY`, `GCS_BUCKET`, `GCS_KEY_JSON` (già configurati)
+- **Make target:** `make backfill-estrazioni` oppure `make backfill-estrazioni-resume JOB_ID=...`
 
 ---
 
@@ -111,6 +117,7 @@ Output: Email (Resend) + GCS Storage
 | `frodi_lookup_job_chunks` | Chunk completati per lookup | Service role only |
 | `frodi_staging_state` | Stato del dataset storico caricato in `storico_temp` | Service role only |
 | `frodi_estrazioni` | Storico rolling 30gg delle estrazioni grezze (web/app/daily) per analisi ad-hoc via SQL | Service role only |
+| `frodi_backfill_jobs` | Stato job per backfill_frodi_estrazioni (1 file GCS per invocazione) | Service role only |
 
 ### Funzioni principali
 
@@ -191,4 +198,5 @@ DEDUPLICATION_ENABLED         # Solo elabora_frodi_gcs
 | 2026-03-30 | Fix invio allegati email grandi senza stack overflow in base64 | elabora_frodi_storico_combined + elabora_frodi_lookup |
 | 2026-03-30 | Aumento chunk size job-based da 1000 a 2500 mantenendo batch insert a 500 | elabora_frodi_storico_combined + elabora_frodi_lookup |
 | 2026-03-30 | Reuse automatico di `storico_temp` tramite fingerprint GCS e stato staging condiviso | elabora_frodi_storico_combined + elabora_frodi_lookup + DB |
-| 2026-04-21 | Nuova tabella `frodi_estrazioni` (rolling 30gg) popolata da bisettimanale + daily; script backfill GCS; drop di `filtra_storico_1_2_contratti`, `insert_processed_contract`, `is_contract_processed` (orfane) | DB + bisettimanale + gcs + scripts |
+| 2026-04-21 | Nuova tabella `frodi_estrazioni` (rolling 30gg) popolata da bisettimanale + daily; drop di `filtra_storico_1_2_contratti`, `insert_processed_contract`, `is_contract_processed` (orfane) | DB + bisettimanale + gcs |
+| 2026-04-21 | Nuova edge function `backfill_frodi_estrazioni` (job-based, 1 file GCS per invocazione) + tabella `frodi_backfill_jobs`; rimpiazza lo script locale | backfill_frodi_estrazioni + DB + scripts |
