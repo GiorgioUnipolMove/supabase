@@ -53,19 +53,45 @@ Output: Email (Resend) + GCS Storage
 ### 4. `elabora_frodi_storico_combined` — Storico combinato Web + App
 - **Frequenza:** On-demand
 - **Sorgente:** Due file in GCS: uno con "STORICO" senza "app" (web) + uno con "STORICO" + "app"
-- **Chunking:** 10.000 righe per invocazione, elabora web poi app senza truncare staging
+- **Orchestrazione:** Job-based per piano Supabase Free (`action: start | continue | status`)
+- **Chunking:** 1 chunk per invocazione (`CHUNK_SIZE=2500`, `BATCH_SIZE=500`), elabora web poi app senza truncare staging
+- **Start lazy:** non conta più tutte le righe all'avvio; legge header/totali solo quando servono
+- **Idempotenza:** tabella chunk completati per evitare duplicazioni su retry
+- **Riutilizzo staging:** se i fingerprint dei file GCS web/app coincidono con l’ultimo dataset già caricato, salta l’import e va direttamente in aggregazione
 - **Deduplicazione:** NO
 - **Output CSV:** Colonne normalizzate `Device ID, Contratto, Countries, States, Cities, Canale` (Web/App)
 - **Naming file GCS:** `storico_web_YYYYMMDD_YYYYMMDD.zip` e `storico_app_YYYYMMDD_YYYYMMDD.zip`
-- **Parametri:** `{ "min_contracts": 2, "max_contracts": 2 }` per estrarre esattamente 2 contratti
+- **Parametri start:** `{ "action": "start", "min_contracts": 2, "max_contracts": 2, "skip_email": true }`
+- **Parametri continue:** `{ "action": "continue", "job_id": "..." }`
+- **Parametri status:** `{ "action": "status", "job_id": "..." }`
+- **Runner locale:** `node scripts/run-elabora-frodi-storico-combined.mjs auto --min-contracts 2 --max-contracts 2 --skip-email`
+- **Env runner locale:** copia `.env.frodi-combined.example` in `.env.frodi-combined.local` e imposta `FRODI_COMBINED_KEY`
+- **Make target:** `make frodi-combined` oppure `make frodi-combined-status JOB_ID=...`
 
 ### 5. `elabora_frodi_lookup` — Lookup contratti per lista Device ID
 - **Frequenza:** On-demand (richieste una tantum tipo quella di Pietro)
 - **Sorgente:** File `lookup_*.csv` in GCS (colonne: `DEVICE ID`, `CANALE`) + file storici web+app
-- **Chunking:** Stesso approccio di storico_combined per i file storici
+- **Orchestrazione:** Job-based per piano Supabase Free (`action: start | continue | status`)
+- **Chunking:** 1 chunk per invocazione (`CHUNK_SIZE=2500`, `BATCH_SIZE=500`)
+- **Idempotenza:** tabella chunk completati per evitare duplicazioni su retry
+- **Riutilizzo staging:** se lo storico web/app già caricato in `storico_temp` corrisponde ai file GCS correnti, salta il reimport e fa solo il match dei Device ID
 - **Output CSV:** Tutti i contratti trovati per i Device ID forniti, con colonna `Canale`
 - **Naming file GCS:** `lookup_device_ids.csv` + `storico_web_*.zip` + `storico_app_*.zip`
-- **Parametri:** `{}` (nessun parametro richiesto, legge tutto da GCS)
+- **Parametri start:** `{ "action": "start", "skip_email": false }`
+- **Parametri continue:** `{ "action": "continue", "job_id": "..." }`
+- **Parametri status:** `{ "action": "status", "job_id": "..." }`
+- **Runner locale:** `node scripts/run-elabora-frodi-lookup.mjs auto`
+- **Make target:** `make frodi-lookup` oppure `make frodi-lookup-status JOB_ID=...`
+
+### 6. `backfill-frodi-estrazioni` — Script backfill storico 30gg (non edge function)
+- **Frequenza:** On-demand (una tantum per popolare `frodi_estrazioni` dopo la prima deploy)
+- **Sorgente:** Tutti i file `.csv` in GCS non-output, non-storico, aggiornati negli ultimi N giorni
+- **Canali gestiti:** `web` (input_7days_web_*), `app` (input_7days_app_*), `daily` (altri csv)
+- **Insert:** Upsert in `frodi_estrazioni` con `ON CONFLICT DO NOTHING` su `(marketing_id, contratto, canale, extraction_date)`
+- **Parametri CLI:** `--days 30`, `--source web|app|daily|all`, `--dry-run`
+- **Runner locale:** `node scripts/backfill-frodi-estrazioni.mjs --days 30 --source all`
+- **Make target:** `make backfill-estrazioni` oppure `make backfill-estrazioni-dry`
+- **Env runner:** usa `.env.frodi-combined.local` (richiede `SB_URL`, `SB_SERVICE_ROLE_KEY`, `GCS_BUCKET`, `GCS_KEY_JSON`)
 
 ---
 
@@ -79,17 +105,21 @@ Output: Email (Resend) + GCS Storage
 | `processed_contracts` | Cache deduplicazione 30gg | Public CRUD |
 | `storico_temp` | Staging import storico | Service role only |
 | `storico_output_temp` | Staging output filtrato | Service role only |
+| `frodi_combined_jobs` | Stato job per storico combined | Service role only |
+| `frodi_combined_job_chunks` | Chunk completati per storico combined | Service role only |
+| `frodi_lookup_jobs` | Stato job per lookup | Service role only |
+| `frodi_lookup_job_chunks` | Chunk completati per lookup | Service role only |
+| `frodi_staging_state` | Stato del dataset storico caricato in `storico_temp` | Service role only |
+| `frodi_estrazioni` | Storico rolling 30gg delle estrazioni grezze (web/app/daily) per analisi ad-hoc via SQL | Service role only |
 
 ### Funzioni principali
 
 | Funzione | Scopo |
 |---|---|
 | `crea_output_storico_filtrato(min, max, source)` | Filtra device per range contratti, timeout 120s |
-| `filtra_storico_1_2_contratti()` | Filtra device con 1-2 contratti unici |
-| `cleanup_old_contracts()` | Elimina contratti > 30 giorni |
+| `cleanup_old_contracts()` | Elimina contratti `processed_contracts` > 30 giorni |
+| `cleanup_old_estrazioni()` | Elimina righe `frodi_estrazioni` > 30 giorni |
 | `truncate_staging_tables()` | Svuota staging (più efficiente di DELETE) |
-| `insert_processed_contract(...)` | Inserisce contratto processato (ON CONFLICT DO NOTHING) |
-| `is_contract_processed(...)` | Controlla se contratto già processato negli ultimi 30gg |
 
 ---
 
@@ -155,4 +185,10 @@ DEDUPLICATION_ENABLED         # Solo elabora_frodi_gcs
 | 2025-12-17 | Supporto multi-source (web/app), normalizzazione UPPERCASE | DB + storico |
 | 2026-03-30 | Commenti aggiornati a >= N_MINIMO+1, soglia aggiunta alla mail | bisettimanale |
 | 2026-03-30 | Nuova funzione storico combinato web+app con colonna Canale | elabora_frodi_storico_combined |
+| 2026-03-30 | Refactor combined per piano Free: job state, chunk idempotenti, start lazy | elabora_frodi_storico_combined + DB |
 | 2026-03-30 | Nuova funzione lookup contratti per lista Device ID | elabora_frodi_lookup |
+| 2026-03-30 | Refactor lookup per piano Free: job state, chunk idempotenti, runner locale | elabora_frodi_lookup + DB |
+| 2026-03-30 | Fix invio allegati email grandi senza stack overflow in base64 | elabora_frodi_storico_combined + elabora_frodi_lookup |
+| 2026-03-30 | Aumento chunk size job-based da 1000 a 2500 mantenendo batch insert a 500 | elabora_frodi_storico_combined + elabora_frodi_lookup |
+| 2026-03-30 | Reuse automatico di `storico_temp` tramite fingerprint GCS e stato staging condiviso | elabora_frodi_storico_combined + elabora_frodi_lookup + DB |
+| 2026-04-21 | Nuova tabella `frodi_estrazioni` (rolling 30gg) popolata da bisettimanale + daily; script backfill GCS; drop di `filtra_storico_1_2_contratti`, `insert_processed_contract`, `is_contract_processed` (orfane) | DB + bisettimanale + gcs + scripts |

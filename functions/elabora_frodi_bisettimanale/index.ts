@@ -6,6 +6,11 @@ import { trovaCsvPerCanale, leggiDaGCS } from "./gcs.ts";
 import { filtraCSVBisettimanale } from "./csv.ts";
 import { salvaInSupabaseStorage, salvaLogDB } from "./supabase.ts";
 import { inviaEmailResend, extractDateRangeFromFilename } from "./email.ts";
+import {
+  cleanupFrodiEstrazioni,
+  extractionDateFromFilename,
+  saveFrodiEstrazioni,
+} from "./frodi_estrazioni.ts";
 
 // Environment variables
 const sbUrl = Deno.env.get("SB_URL")!;
@@ -88,6 +93,9 @@ serve(async (req) => {
     }
     console.log(`📡 Request type: ${isCron ? "CRON" : "MANUAL TEST"}`);
 
+    // Cleanup storico estrazioni > 30gg (non bloccante)
+    await cleanupFrodiEstrazioni(supabase);
+
     // ============================================
     // STEP 1: Ricerca file CSV per entrambi i canali
     // ============================================
@@ -144,6 +152,18 @@ serve(async (req) => {
         combinedContent = webLines.join("\n"); // Include header con colonna Canale
         headerSet = true;
       }
+
+      try {
+        await saveFrodiEstrazioni(
+          supabase,
+          filteredWeb.righeAll,
+          'web',
+          extractionDateFromFilename(inputFileWeb),
+          inputFileWeb,
+        );
+      } catch (err) {
+        console.warn("⚠️ saveFrodiEstrazioni web fallito:", (err as Error).message);
+      }
     }
 
     // Elabora APP
@@ -161,6 +181,18 @@ serve(async (req) => {
           combinedContent = appLines.join("\n");
           headerSet = true;
         }
+      }
+
+      try {
+        await saveFrodiEstrazioni(
+          supabase,
+          filteredApp.righeAll,
+          'app',
+          extractionDateFromFilename(inputFileApp),
+          inputFileApp,
+        );
+      } catch (err) {
+        console.warn("⚠️ saveFrodiEstrazioni app fallito:", (err as Error).message);
       }
     }
 

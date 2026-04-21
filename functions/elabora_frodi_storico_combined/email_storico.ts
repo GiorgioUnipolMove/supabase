@@ -11,6 +11,18 @@
  * - File < 10 MB: Allegato diretto
  * - File >= 10 MB: Link download
  */
+function encodeBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + CHUNK_SIZE);
+    binary += String.fromCharCode(...chunk);
+  }
+
+  return btoa(binary);
+}
+
 export async function inviaEmailStoricoConLink(
   destinatari: string[],
   stats: { idValidi: number; righeElaborate: number },
@@ -54,12 +66,12 @@ Periodo: ${periodoStorico}
 Sorgente: ${sourceLabel}
 Filtro applicato: ${rangeLabel} contratti per device
 
-Nessun device trovato con ${rangeLabel} contratti nel periodo analizzato ✅
+Nessun device trovato con ${rangeLabel} nel periodo analizzato ✅
 
 Cordiali saluti,
 Team Digital Channels`;
 
-      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel} contratti) - Nessun Device Trovato ✅`;
+      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel}) - Nessun Device Trovato ✅`;
     } else {
       const isZip = fileOutput.toLowerCase().endsWith('.zip');
       const fileType = isZip ? 'ZIP (contiene CSV)' : 'CSV';
@@ -67,7 +79,7 @@ Team Digital Channels`;
       if (useAttachment) {
         corpo = `Ciao,
 
-in allegato trovi l'estrazione storica dei device con ${rangeLabel} contratti.
+in allegato trovi l'estrazione storica dei device con ${rangeLabel}.
 
 📊 STATISTICHE ESTRAZIONE:
 - Periodo analizzato: ${periodoStorico}
@@ -90,7 +102,7 @@ Team Digital Channels`;
       } else {
         corpo = `Ciao,
 
-l'estrazione storica dei device con ${rangeLabel} contratti è disponibile al seguente link:
+l'estrazione storica dei device con ${rangeLabel} è disponibile al seguente link:
 
 📥 Download File (${fileType}):
 ${fileUrl}
@@ -117,7 +129,7 @@ Cordiali saluti,
 Team Digital Channels`;
       }
 
-      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel} contratti) - ${periodoStorico}`;
+      subject = `Estrazione Storica ${sourceLabel} (${rangeLabel}) - ${periodoStorico}`;
     }
 
     // Prepare email payload
@@ -130,7 +142,7 @@ Team Digital Channels`;
 
     // Add attachment if applicable
     if (useAttachment && fileContent) {
-      const base64Content = btoa(String.fromCharCode(...fileContent));
+      const base64Content = encodeBase64(fileContent);
       emailPayload.attachments = [
         {
           filename: fileOutput,

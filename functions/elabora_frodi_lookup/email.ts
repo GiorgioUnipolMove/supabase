@@ -16,6 +16,18 @@
  * @param emailSender - Indirizzo mittente
  * @param fileContent - (opzionale) Contenuto binario del file per allegato diretto
  */
+function encodeBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + CHUNK_SIZE);
+    binary += String.fromCharCode(...chunk);
+  }
+
+  return btoa(binary);
+}
+
 export async function inviaEmailLookup(
   destinatari: string[],
   stats: { deviceIds: number; righeElaborate: number },
@@ -140,7 +152,7 @@ Team Digital Channels`;
 
     // Aggiungi allegato se applicabile
     if (useAttachment && fileContent) {
-      const base64Content = btoa(String.fromCharCode(...fileContent));
+      const base64Content = encodeBase64(fileContent);
       emailPayload.attachments = [
         {
           filename: fileOutput,

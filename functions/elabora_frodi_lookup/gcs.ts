@@ -137,7 +137,14 @@ export async function trovaFileStorico(
   bucket: string,
   gcsKeyJson: string,
   source?: 'web' | 'mobile_app'
-): Promise<{ tipo: "csv" | "zip"; file: string }> {
+): Promise<{
+  tipo: "csv" | "zip";
+  file: string;
+  updated: string | null;
+  size: number | null;
+  generation: string | null;
+  etag: string | null;
+}> {
   try {
     console.log(`📁 Ricerca file STORICO nel bucket: ${bucket}`);
     if (source) {
@@ -184,9 +191,17 @@ export async function trovaFileStorico(
       );
 
     if (csvFiles.length > 0) {
-      const file = csvFiles[0].name;
+      const latest = csvFiles[0];
+      const file = latest.name;
       console.log(`✓ File CSV STORICO trovato (più recente): ${file}`);
-      return { tipo: "csv", file };
+      return {
+        tipo: "csv",
+        file,
+        updated: latest.updated ?? null,
+        size: latest.size ? Number(latest.size) : null,
+        generation: latest.generation ?? null,
+        etag: latest.etag ?? null,
+      };
     }
 
     // 2. FALLBACK: Cerca file ZIP con "STORICO"
@@ -205,10 +220,18 @@ export async function trovaFileStorico(
       );
 
     if (zipFiles.length > 0) {
-      const file = zipFiles[0].name;
+      const latest = zipFiles[0];
+      const file = latest.name;
       console.log(`✓ File ZIP STORICO trovato (più recente): ${file}`);
       console.log(`ℹ️ Il file verrà scompattato automaticamente`);
-      return { tipo: "zip", file };
+      return {
+        tipo: "zip",
+        file,
+        updated: latest.updated ?? null,
+        size: latest.size ? Number(latest.size) : null,
+        generation: latest.generation ?? null,
+        etag: latest.etag ?? null,
+      };
     }
 
     // 3. Nessun file trovato

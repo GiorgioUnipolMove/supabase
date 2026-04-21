@@ -43,12 +43,21 @@ export function parseCSVLine(line: string): string[] {
   });
 }
 
+interface RigaNormalizzata {
+  marketingId: string;
+  contratto: string;
+  countries: string;
+  states: string;
+  cities: string;
+}
+
 interface FiltroResult {
   contenuto: string;
   stats: {
     idValidi: number;
     righeElaborate: number;
   };
+  righeAll: RigaNormalizzata[];
 }
 
 /**
@@ -130,14 +139,9 @@ export function filtraCSVBisettimanale(
   // Mappa: marketingId -> Set di contratti
   const idContratti = new Map<string, Set<string>>();
   // Mappa: marketingId -> array di righe normalizzate (oggetti con valori estratti)
-  interface RigaNormalizzata {
-    marketingId: string;
-    contratto: string;
-    countries: string;
-    states: string;
-    cities: string;
-  }
   const righePerID = new Map<string, RigaNormalizzata[]>();
+  // Flat array con TUTTE le righe (usato per persistere in frodi_estrazioni)
+  const righeAll: RigaNormalizzata[] = [];
 
   // FASE 1: Raggruppa per marketing ID
   for (let i = 1; i < righe.length; i++) {
@@ -151,13 +155,16 @@ export function filtraCSVBisettimanale(
     const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
 
     if (marketingId && contratto) {
+      const normalizzata: RigaNormalizzata = { marketingId, contratto, countries, states, cities };
+      righeAll.push(normalizzata);
+
       if (!idContratti.has(marketingId)) {
         idContratti.set(marketingId, new Set());
         righePerID.set(marketingId, []);
       }
 
       idContratti.get(marketingId)!.add(contratto);
-      righePerID.get(marketingId)!.push({ marketingId, contratto, countries, states, cities });
+      righePerID.get(marketingId)!.push(normalizzata);
     }
   }
 
@@ -216,5 +223,6 @@ export function filtraCSVBisettimanale(
       idValidi: idValidi.length,
       righeElaborate: righeOutput.length - 1,
     },
+    righeAll,
   };
 }

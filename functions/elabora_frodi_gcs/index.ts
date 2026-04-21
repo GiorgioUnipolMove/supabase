@@ -7,6 +7,8 @@ import { salvaInSupabaseStorage, salvaLogDB } from "./supabase.ts";
 import { inviaEmailResend, extractDateRangeFromFilename } from "./email.ts";
 // Import NEW deduplication module
 import { getProcessedContracts, saveProcessedContracts, cleanupOldContracts } from "./deduplication.ts";
+// Import storico estrazioni (rolling 30gg)
+import { cleanupFrodiEstrazioni, extractionDateFromFilename, saveFrodiEstrazioni } from "./frodi_estrazioni.ts";
 // Environment variables
 const sbUrl = Deno.env.get("SB_URL");
 const sbServiceRoleKey = Deno.env.get("SB_SERVICE_ROLE_KEY");
@@ -65,6 +67,8 @@ const supabase = createClient(sbUrl, sbServiceRoleKey);
     console.log("🚀 INIZIO ELABORAZIONE");
     console.log(`🔧 Config: N_MINIMO=${nMinimo}, Dedup=${DEDUPLICATION_ENABLED ? "ON" : "OFF"}`);
     console.log(`📡 Request type: ${isCron ? "CRON" : "MANUAL TEST"}`);
+    // Cleanup storico estrazioni > 30gg (non bloccante)
+    await cleanupFrodiEstrazioni(supabase);
     // ============================================
     // STEP 0: Setup deduplicazione
     // ============================================
@@ -108,6 +112,20 @@ const supabase = createClient(sbUrl, sbServiceRoleKey);
     }
     const stats = filteredResult.stats;
     log.righe_escluse_duplicati = stats.righeEsclusePerDuplicato || 0;
+    // Persisti TUTTE le righe grezze in frodi_estrazioni (dedup per canale+data)
+    if (stats.righeAll && stats.righeAll.length) {
+      try {
+        await saveFrodiEstrazioni(
+          supabase,
+          stats.righeAll,
+          'daily',
+          extractionDateFromFilename(inputFile),
+          inputFile,
+        );
+      } catch (err) {
+        console.warn("⚠️ saveFrodiEstrazioni daily fallito:", err.message);
+      }
+    }
     if (emailRecipients.length === 0) {
       throw new Error("EMAIL_RECIPIENTS non configurato");
     }

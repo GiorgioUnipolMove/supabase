@@ -42,6 +42,9 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   const header = parseCSVLine(headerLine);
   let colMarketingId = null;
   let colContratto = null;
+  let colCountries = null;
+  let colStates = null;
+  let colCities = null;
   for (const col of header){
     const colLower = col.toLowerCase();
     if (colLower.includes("marketing cloud id") || colLower.includes("evar101")) {
@@ -50,20 +53,37 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     if (colLower.includes("telepedaggio") && colLower.includes("contratto") || colLower.includes("evar186")) {
       colContratto = col;
     }
+    if (colLower.includes("geosegmentation countries") || colLower === "countries") {
+      colCountries = col;
+    }
+    if (colLower.includes("geosegmentation states") || colLower === "states") {
+      colStates = col;
+    }
+    if (colLower === "cities") {
+      colCities = col;
+    }
   }
   if (!colMarketingId || !colContratto) {
     throw new Error(`Colonne non trovate! Disponibili: ${header.join(", ")}`);
   }
   const idxMarketingId = header.indexOf(colMarketingId);
   const idxContratto = header.indexOf(colContratto);
+  const idxCountries = colCountries ? header.indexOf(colCountries) : -1;
+  const idxStates = colStates ? header.indexOf(colStates) : -1;
+  const idxCities = colCities ? header.indexOf(colCities) : -1;
   const idContratti = new Map();
   const righePerID = new Map();
+  const righeAll = [];
   for(let i = 1; i < righe.length; i++){
     if (righe[i].trim() === "") continue;
     const row = parseCSVLine(righe[i]);
     const marketingId = row[idxMarketingId]?.trim() || "";
     const contratto = row[idxContratto]?.trim() || "";
     if (marketingId && contratto) {
+      const countries = idxCountries >= 0 ? (row[idxCountries]?.trim() || "") : "";
+      const states = idxStates >= 0 ? (row[idxStates]?.trim() || "") : "";
+      const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
+      righeAll.push({ marketingId, contratto, countries, states, cities });
       if (!idContratti.has(marketingId)) {
         idContratti.set(marketingId, new Set());
         righePerID.set(marketingId, []);
@@ -98,7 +118,8 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     contenuto: righeOutput.join("\n"),
     stats: {
       idValidi: idValidi.length,
-      righeElaborate: righeOutput.length - 1
+      righeElaborate: righeOutput.length - 1,
+      righeAll
     }
   };
 }
@@ -120,6 +141,9 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   const header = parseCSVLine(headerLine);
   let colMarketingId = null;
   let colContratto = null;
+  let colCountries = null;
+  let colStates = null;
+  let colCities = null;
   for (const col of header){
     const colLower = col.toLowerCase();
     if (colLower.includes("marketing cloud id") || colLower.includes("evar101")) {
@@ -128,12 +152,24 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     if (colLower.includes("telepedaggio") && colLower.includes("contratto") || colLower.includes("evar186")) {
       colContratto = col;
     }
+    if (colLower.includes("geosegmentation countries") || colLower === "countries") {
+      colCountries = col;
+    }
+    if (colLower.includes("geosegmentation states") || colLower === "states") {
+      colStates = col;
+    }
+    if (colLower === "cities") {
+      colCities = col;
+    }
   }
   if (!colMarketingId || !colContratto) {
     throw new Error(`Colonne non trovate! Disponibili: ${header.join(", ")}`);
   }
   const idxMarketingId = header.indexOf(colMarketingId);
   const idxContratto = header.indexOf(colContratto);
+  const idxCountries = colCountries ? header.indexOf(colCountries) : -1;
+  const idxStates = colStates ? header.indexOf(colStates) : -1;
+  const idxCities = colCities ? header.indexOf(colCities) : -1;
   console.log(`\n✓ Colonne trovate:`);
   console.log(`  - Marketing ID: ${colMarketingId}`);
   console.log(`  - Contratto: ${colContratto}`);
@@ -151,6 +187,7 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   const idContratti = new Map();
   const righePerID = new Map();
   const newContracts = [];
+  const righeAll = [];
   let righeEsclusePerDuplicato = 0;
   for(let i = 1; i < righe.length; i++){
     if (righe[i].trim() === "") continue;
@@ -158,6 +195,11 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     const marketingId = row[idxMarketingId]?.trim() || "";
     const contratto = row[idxContratto]?.trim() || "";
     if (!marketingId || !contratto) continue;
+    const countries = idxCountries >= 0 ? (row[idxCountries]?.trim() || "") : "";
+    const states = idxStates >= 0 ? (row[idxStates]?.trim() || "") : "";
+    const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
+    // Salva SEMPRE la riga grezza in righeAll (per frodi_estrazioni)
+    righeAll.push({ marketingId, contratto, countries, states, cities });
     // Genera hash
     const contractHash = await generateHash(marketingId, contratto);
     // Controlla se è duplicato
@@ -212,7 +254,8 @@ export function filtraCSV(contenutoCsv, nMinimo) {
       idValidi: idValidi.length,
       righeElaborate: righeOutput.length - 1,
       righeEsclusePerDuplicato,
-      newContracts
+      newContracts,
+      righeAll
     }
   };
 }

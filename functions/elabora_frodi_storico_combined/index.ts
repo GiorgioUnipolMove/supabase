@@ -1,279 +1,763 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { zipSync, unzipSync } from "https://esm.sh/fflate@0.8.1";
+import { unzipSync, zipSync } from "https://esm.sh/fflate@0.8.1";
 
-// Import local modules
-import { trovaFileStorico, scaricaFileBinario } from "./gcs.ts";
+import { scaricaFileBinario, trovaFileStorico } from "./gcs.ts";
 import { parseCSVLine } from "./csv.ts";
 import { salvaInSupabaseStorage, salvaLogDB } from "./supabase.ts";
 import { inviaEmailStoricoConLink } from "./email_storico.ts";
-import { detectSource, findColumnIndexes, getSourceLabel, type DataSource } from "./csv-harmonizer.ts";
+import { type DataSource, findColumnIndexes } from "./csv-harmonizer.ts";
 
-// --- Config ---
 const sbUrl = Deno.env.get("SB_URL")!;
 const sbServiceRoleKey = Deno.env.get("SB_SERVICE_ROLE_KEY")!;
 const gcsBucket = Deno.env.get("GCS_BUCKET")!;
 const gcsKeyJson = Deno.env.get("GCS_KEY_JSON")!;
 const resendApiKey = Deno.env.get("RESEND_API_KEY")!;
 const emailSender = Deno.env.get("EMAIL_SENDER")!;
-const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").filter((e) => e.trim());
+const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").filter((
+  e,
+) => e.trim());
 const supabase = createClient(sbUrl, sbServiceRoleKey);
 
-const CHUNK_SIZE = 10000; // Process 10,000 rows per invocation (optimized for 2-sec CPU limit)
-const BATCH_SIZE = 5000;  // Insert 5,000 rows per transaction within a chunk
+const CHUNK_SIZE = 2500;
+const BATCH_SIZE = 500;
 const TEMP_TABLE_NAME = "storico_temp";
-const FUNCTION_NAME = "elabora_frodi_storico_combined";
+const JOB_TABLE_NAME = "frodi_combined_jobs";
+const JOB_CHUNKS_TABLE_NAME = "frodi_combined_job_chunks";
+const STAGING_STATE_TABLE_NAME = "frodi_staging_state";
+const STAGING_SCOPE = "historical_web_app";
 const OUTPUT_HEADER = "Device ID,Contratto,Countries,States,Cities,Canale";
 
-// --- ChunkState type ---
-interface ChunkState {
-  phase: 'web' | 'app';
-  webFile: string;         // web CSV filename in frodi-input storage
-  appFile: string;         // app CSV filename in frodi-input storage
-  inputFile: string;       // current file being processed
-  totalRows: number;
-  chunkNumber: number;
-  headerLine: string;      // header of current file being processed
-  webHeaderLine: string;   // web file header (saved for reference)
-  appHeaderLine: string;   // app file header
-  appTotalRows: number;    // app total rows (needed when transitioning)
-  minContracts: number;
-  maxContracts: number | null;
-  source: 'web' | 'mobile_app';
+interface HistoricalInputFile {
+  tipo: "csv" | "zip";
+  file: string;
+  updated: string | null;
+  size: number | null;
+  generation: string | null;
+  etag: string | null;
 }
 
-// --- Main Handler ---
+interface StagingState {
+  scope: string;
+  status: "empty" | "importing" | "ready" | "invalid";
+  web_fingerprint: string | null;
+  app_fingerprint: string | null;
+  web_gcs_file: string | null;
+  app_gcs_file: string | null;
+  web_storage_file: string | null;
+  app_storage_file: string | null;
+  web_total_rows: number | null;
+  app_total_rows: number | null;
+}
+
+interface CombinedJob {
+  id: string;
+  status: "running" | "completed" | "error";
+  phase: "web" | "app" | "aggregation" | "done";
+  web_file: string;
+  app_file: string;
+  web_total_rows: number | null;
+  app_total_rows: number | null;
+  web_header_line: string | null;
+  app_header_line: string | null;
+  current_chunk: number;
+  min_contracts: number;
+  max_contracts: number | null;
+  skip_email: boolean;
+  last_error: string | null;
+}
+
 serve(async (req) => {
   const body = await req.json().catch(() => ({}));
   const {
-    chunkState,
-    skip_email,
+    action = "start",
+    job_id,
+    skip_email = false,
     skip_import,
     min_contracts = 1,
     max_contracts = 2,
-    webFile,
-    appFile,
     minContracts: bodyMinContracts,
     maxContracts: bodyMaxContracts,
   } = body;
 
-  // Resolve maxContracts: explicit null means no upper limit
-  const maxContracts = max_contracts === undefined ? 2 : max_contracts;
+  const resolvedMaxContracts = max_contracts === undefined ? 2 : max_contracts;
 
-  // If skip_import is true, run only the final aggregation using existing data in storico_temp
   if (skip_import) {
     console.log("⚡ MODALITÀ SKIP IMPORT: uso dati esistenti in storico_temp");
 
     const minC: number = bodyMinContracts ?? min_contracts ?? 1;
-    const maxC: number | null = bodyMaxContracts !== undefined ? bodyMaxContracts : maxContracts;
+    const maxC: number | null = bodyMaxContracts !== undefined
+      ? bodyMaxContracts
+      : resolvedMaxContracts;
 
     try {
       await runFinalAggregation(skip_email || false, undefined, minC, maxC);
       return new Response(
-        JSON.stringify({ status: "success", message: "Aggregazione combined completata usando dati esistenti" }),
-        { status: 200 }
+        JSON.stringify({
+          status: "success",
+          message: "Aggregazione combined completata usando dati esistenti",
+        }),
+        { status: 200 },
       );
     } catch (error) {
-      console.error("❌ ERRORE in skip_import mode:", error);
       return new Response(
-        JSON.stringify({ status: "error", message: error.message }),
-        { status: 500 }
+        JSON.stringify({
+          status: "error",
+          message: error instanceof Error ? error.message : String(error),
+        }),
+        { status: 500 },
       );
     }
   }
 
-  // If chunkState is missing, this is the initial call to start the process.
-  if (!chunkState) {
-    return await handleInitialRequest(skip_email, min_contracts, maxContracts);
+  if (action === "status") {
+    return await handleJobStatus(job_id);
   }
-  // Otherwise, this is a subsequent call to process a specific chunk.
-  else {
-    return await handleChunkProcessing(chunkState as ChunkState, skip_email);
+
+  if (action === "continue") {
+    return await handleContinueJob(job_id);
   }
+
+  return await handleStartJob(
+    skip_email || false,
+    min_contracts,
+    resolvedMaxContracts,
+  );
 });
 
-// ---------------------------------------------------------------------------
-// handleInitialRequest
-// ---------------------------------------------------------------------------
-
-/**
- * Handles the very first request:
- * 1. Finds/prepares both web and app CSV files in storage
- * 2. Truncates the staging table
- * 3. Kicks off chunk 0 of the web phase
- */
-async function handleInitialRequest(
+async function handleStartJob(
   skipEmail: boolean,
   minContracts: number = 1,
-  maxContracts: number | null = 2
+  maxContracts: number | null = 2,
 ) {
-  console.log("🚀 INIZIO ELABORAZIONE STORICA COMBINED (Web + App)");
-  const rangeLabel = maxContracts === null ? `${minContracts}+` : `${minContracts}-${maxContracts}`;
+  console.log("🚀 INIZIO ELABORAZIONE STORICA COMBINED (job mode)");
+  const rangeLabel = maxContracts === null
+    ? `${minContracts}+`
+    : `${minContracts}-${maxContracts}`;
   console.log(`📊 Filtro: ${rangeLabel} contratti per dispositivo`);
   if (skipEmail) console.log("ℹ️ Modalità TEST: Email disabilitata");
 
   try {
-    // Step 1: Find/prepare both files
-    console.log("\n[1/3] Ricerca e preparazione file Web...");
-    const webFile = await findOrPrepareInputFile('web');
-    console.log(`✓ File Web pronto: ${webFile}`);
+    console.log("\n[1/4] Ricerca ultimo file Web su GCS...");
+    const webInput = await trovaFileStorico(gcsBucket, gcsKeyJson, "web");
+    const webFingerprint = buildHistoricalFingerprint(webInput);
+    console.log(`✓ File Web trovato: ${webInput.file}`);
 
-    console.log("\n[2/3] Ricerca e preparazione file App...");
-    const appFile = await findOrPrepareInputFile('mobile_app');
+    console.log("\n[2/4] Ricerca ultimo file App su GCS...");
+    const appInput = await trovaFileStorico(gcsBucket, gcsKeyJson, "mobile_app");
+    const appFingerprint = buildHistoricalFingerprint(appInput);
+    console.log(`✓ File App trovato: ${appInput.file}`);
+
+    const stagingState = await getStagingState();
+    const canReuseStaging = !!stagingState &&
+      stagingState.status === "ready" &&
+      stagingState.web_fingerprint === webFingerprint &&
+      stagingState.app_fingerprint === appFingerprint;
+
+    if (canReuseStaging) {
+      console.log("♻️ Staging già allineato ai file GCS correnti, salto reimport.");
+
+      const { data: createdJob, error: createJobError } = await supabase
+        .from(JOB_TABLE_NAME)
+        .insert({
+          status: "running",
+          phase: "aggregation",
+          web_file: webInput.file,
+          app_file: appInput.file,
+          web_total_rows: stagingState.web_total_rows,
+          app_total_rows: stagingState.app_total_rows,
+          web_header_line: null,
+          app_header_line: null,
+          current_chunk: 0,
+          min_contracts: minContracts,
+          max_contracts: maxContracts,
+          skip_email: skipEmail,
+        })
+        .select("*")
+        .single();
+
+      if (createJobError || !createdJob) {
+        throw new Error(`Creazione job fallita: ${createJobError?.message}`);
+      }
+
+      const stepResult = await processJobChunk(createdJob as CombinedJob);
+      return new Response(
+        JSON.stringify({
+          status: stepResult.status,
+          job_id: createdJob.id,
+          phase: stepResult.phase,
+          current_chunk: stepResult.currentChunk,
+          next_action: stepResult.nextAction,
+          chunk_size: CHUNK_SIZE,
+          reused_staging: true,
+          message: stepResult.message,
+        }),
+        { status: 202 },
+      );
+    }
+
+    console.log("\n[3/4] Preparazione file aggiornati in Supabase Storage...");
+    const webFile = await prepareStorageFile(webInput);
+    const appFile = await prepareStorageFile(appInput);
+    console.log(`✓ File Web pronto: ${webFile}`);
     console.log(`✓ File App pronto: ${appFile}`);
 
-    // Step 2: Get row counts and headers for both files
-    console.log("\n[3/3] Lettura header e conteggio righe...");
-
-    const { data: webCsvData, error: webDownloadError } = await supabase.storage
-      .from("frodi-input")
-      .download(webFile);
-    if (webDownloadError || !webCsvData) {
-      throw new Error(`Download Web fallito: ${webDownloadError?.message}`);
-    }
-    const webRows = (await webCsvData.text()).trim().split("\n");
-    const webTotalRows = webRows.length - 1;
-    const webHeaderLine = webRows[0];
-    console.log(`✓ File Web: ${webTotalRows.toLocaleString()} righe, header OK`);
-
-    if (webTotalRows <= 0) {
-      return new Response(
-        JSON.stringify({ message: "File CSV Web vuoto o non valido." }),
-        { status: 400 }
-      );
-    }
-
-    const { data: appCsvData, error: appDownloadError } = await supabase.storage
-      .from("frodi-input")
-      .download(appFile);
-    if (appDownloadError || !appCsvData) {
-      throw new Error(`Download App fallito: ${appDownloadError?.message}`);
-    }
-    const appRows = (await appCsvData.text()).trim().split("\n");
-    const appTotalRows = appRows.length - 1;
-    const appHeaderLine = appRows[0];
-    console.log(`✓ File App: ${appTotalRows.toLocaleString()} righe, header OK`);
-
-    if (appTotalRows <= 0) {
-      return new Response(
-        JSON.stringify({ message: "File CSV App vuoto o non valido." }),
-        { status: 400 }
-      );
-    }
-
-    // Step 3: Truncate staging tables ONCE at the start
-    console.log("\n🧹 Pulizia tabelle staging...");
-    const { error: truncateError } = await supabase.rpc('truncate_staging_tables');
+    console.log("\n[4/4] Pulizia tabelle staging...");
+    const { error: truncateError } = await supabase.rpc(
+      "truncate_staging_tables",
+    );
     if (truncateError) {
-      throw new Error(`Impossibile pulire le tabelle: ${truncateError.message}`);
+      throw new Error(
+        `Impossibile pulire le tabelle: ${truncateError.message}`,
+      );
     }
-    console.log("✓ Tabelle staging pulite.");
 
-    // Step 4: Kick off web phase chunk 0
-    const firstChunkState: ChunkState = {
-      phase: 'web',
-      webFile,
-      appFile,
-      inputFile: webFile,
-      totalRows: webTotalRows,
-      chunkNumber: 0,
-      headerLine: webHeaderLine,
-      webHeaderLine,
-      appHeaderLine,
-      appTotalRows,
-      minContracts,
-      maxContracts,
-      source: 'web',
-    };
+    console.log("\n[4/4] Creazione job...");
+    const { data: createdJob, error: createJobError } = await supabase
+      .from(JOB_TABLE_NAME)
+      .insert({
+        status: "running",
+        phase: "web",
+        web_file: webFile,
+        app_file: appFile,
+        web_total_rows: null,
+        app_total_rows: null,
+        web_header_line: null,
+        app_header_line: null,
+        current_chunk: 0,
+        min_contracts: minContracts,
+        max_contracts: maxContracts,
+        skip_email: skipEmail,
+      })
+      .select("*")
+      .single();
 
-    console.log("Avvio fase WEB - chunk 1...");
-    try {
-      const { error } = await supabase.functions.invoke(FUNCTION_NAME, {
-        body: { chunkState: firstChunkState, skip_email: skipEmail },
-      });
-      if (error) {
-        throw new Error(`Errore durante l'invocazione della funzione: ${error.message}`);
-      }
-      console.log("✓ Fase WEB avviata in background.");
-    } catch (e) {
-      console.error(`❌ Fallimento critico nell'avvio del processo: ${e.message}`);
-      await salvaLogDB(supabase, {
-        timestamp: new Date().toISOString(),
-        status: "errore",
-        errore: `Fallimento nell'avvio del processo combined: ${e.message}`,
-      });
-      throw e;
+    if (createJobError || !createdJob) {
+      throw new Error(`Creazione job fallita: ${createJobError?.message}`);
     }
+
+    await upsertStagingState({
+      scope: STAGING_SCOPE,
+      status: "importing",
+      web_fingerprint: webFingerprint,
+      app_fingerprint: appFingerprint,
+      web_gcs_file: webInput.file,
+      app_gcs_file: appInput.file,
+      web_storage_file: webFile,
+      app_storage_file: appFile,
+      loaded_by_function: "elabora_frodi_storico_combined",
+      loaded_by_job_id: createdJob.id,
+    });
+
+    const stepResult = await processJobChunk(createdJob as CombinedJob);
 
     return new Response(
       JSON.stringify({
-        message: `Processo combined avviato in background. Web: ${webTotalRows.toLocaleString()} righe, App: ${appTotalRows.toLocaleString()} righe. Riceverai un'email al termine.`,
+        status: stepResult.status,
+        job_id: createdJob.id,
+        phase: stepResult.phase,
+        current_chunk: stepResult.currentChunk,
+        next_action: stepResult.nextAction,
+        chunk_size: CHUNK_SIZE,
+        message: stepResult.message,
       }),
-      { status: 202 }
+      { status: 202 },
     );
   } catch (error) {
-    console.error("❌ ERRORE nell'avvio del processo combined:", error);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("❌ ERRORE avvio combined job:", message);
+    await salvaLogDB(supabase, {
+      timestamp: new Date().toISOString(),
+      status: "errore",
+      file_input: "combined_web+app",
+      errore: `Avvio combined job: ${message}`,
+    });
+    return new Response(JSON.stringify({ status: "error", message }), {
+      status: 500,
+    });
+  }
+}
+
+async function handleContinueJob(jobId?: string) {
+  if (!jobId) {
     return new Response(
-      JSON.stringify({ status: "error", message: error.message }),
-      { status: 500 }
+      JSON.stringify({ status: "error", message: "job_id richiesto" }),
+      {
+        status: 400,
+      },
+    );
+  }
+
+  const job = await getJob(jobId);
+  if (!job) {
+    return new Response(
+      JSON.stringify({ status: "error", message: "Job non trovato" }),
+      {
+        status: 404,
+      },
+    );
+  }
+
+  if (job.status === "completed") {
+    return new Response(
+      JSON.stringify({
+        status: "success",
+        job_id: job.id,
+        phase: job.phase,
+        current_chunk: job.current_chunk,
+        next_action: "done",
+        message: "Job già completato",
+      }),
+      { status: 200 },
+    );
+  }
+
+  if (job.status === "error") {
+    return new Response(
+      JSON.stringify({
+        status: "error",
+        job_id: job.id,
+        phase: job.phase,
+        current_chunk: job.current_chunk,
+        message: job.last_error || "Job in errore",
+      }),
+      { status: 409 },
+    );
+  }
+
+  try {
+    const stepResult = await processJobChunk(job);
+    return new Response(
+      JSON.stringify({
+        status: stepResult.status,
+        job_id: job.id,
+        phase: stepResult.phase,
+        current_chunk: stepResult.currentChunk,
+        next_action: stepResult.nextAction,
+        chunk_size: CHUNK_SIZE,
+        message: stepResult.message,
+      }),
+      { status: 200 },
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return new Response(
+      JSON.stringify({ status: "error", message, job_id: job.id }),
+      {
+        status: 500,
+      },
     );
   }
 }
 
-// ---------------------------------------------------------------------------
-// handleChunkProcessing
-// ---------------------------------------------------------------------------
+async function handleJobStatus(jobId?: string) {
+  if (!jobId) {
+    return new Response(
+      JSON.stringify({ status: "error", message: "job_id richiesto" }),
+      {
+        status: 400,
+      },
+    );
+  }
 
-/**
- * Handles the processing of a single chunk of the current phase's CSV file.
- *
- * Flow:
- * - Process chunk rows → insert into storico_temp
- * - If NOT last chunk → invoke next chunk (same phase)
- * - If last chunk + phase='web' → invoke first chunk of app phase (NO truncate)
- * - If last chunk + phase='app' → invoke skip_import aggregation
- */
-async function handleChunkProcessing(chunkState: ChunkState, skipEmail: boolean) {
-  const {
-    phase,
-    webFile,
-    appFile,
-    inputFile,
-    totalRows,
-    chunkNumber,
+  const job = await getJob(jobId);
+  if (!job) {
+    return new Response(
+      JSON.stringify({ status: "error", message: "Job non trovato" }),
+      {
+        status: 404,
+      },
+    );
+  }
+
+  const totalChunks = job.phase === "web" && job.web_total_rows
+    ? Math.ceil(job.web_total_rows / CHUNK_SIZE)
+    : job.phase === "app" && job.app_total_rows
+    ? Math.ceil(job.app_total_rows / CHUNK_SIZE)
+    : null;
+
+  return new Response(
+    JSON.stringify({
+      status: "success",
+      job: {
+        id: job.id,
+        status: job.status,
+        phase: job.phase,
+        current_chunk: job.current_chunk,
+        total_chunks: totalChunks,
+        web_total_rows: job.web_total_rows,
+        app_total_rows: job.app_total_rows,
+        min_contracts: job.min_contracts,
+        max_contracts: job.max_contracts,
+        skip_email: job.skip_email,
+        last_error: job.last_error,
+      },
+    }),
+    { status: 200 },
+  );
+}
+
+async function getJob(jobId: string): Promise<CombinedJob | null> {
+  const { data, error } = await supabase
+    .from(JOB_TABLE_NAME)
+    .select("*")
+    .eq("id", jobId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Lettura job fallita: ${error.message}`);
+  }
+
+  return (data as CombinedJob | null) ?? null;
+}
+
+async function updateJob(
+  jobId: string,
+  patch: Record<string, unknown>,
+): Promise<CombinedJob> {
+  const { data, error } = await supabase
+    .from(JOB_TABLE_NAME)
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq("id", jobId)
+    .select("*")
+    .single();
+
+  if (error || !data) {
+    throw new Error(`Update job fallito: ${error?.message}`);
+  }
+
+  return data as CombinedJob;
+}
+
+function buildHistoricalFingerprint(file: HistoricalInputFile): string {
+  return [
+    file.tipo,
+    file.file,
+    file.updated ?? "no-updated",
+    file.size ?? "no-size",
+    file.generation ?? file.etag ?? "no-version",
+  ].join("|");
+}
+
+async function getStagingState(): Promise<StagingState | null> {
+  const { data, error } = await supabase
+    .from(STAGING_STATE_TABLE_NAME)
+    .select("*")
+    .eq("scope", STAGING_SCOPE)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Lettura staging state fallita: ${error.message}`);
+  }
+
+  return (data as StagingState | null) ?? null;
+}
+
+async function upsertStagingState(patch: Record<string, unknown>): Promise<void> {
+  const { error } = await supabase.from(STAGING_STATE_TABLE_NAME).upsert(
+    {
+      ...patch,
+      scope: STAGING_SCOPE,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "scope" },
+  );
+
+  if (error) {
+    throw new Error(`Upsert staging state fallito: ${error.message}`);
+  }
+}
+
+async function readChunkFromStorage(
+  inputFile: string,
+  chunkNumber: number,
+  existingHeaderLine?: string | null,
+): Promise<{
+  headerLine: string;
+  chunkRows: string[];
+  isLastChunk: boolean;
+  totalRows: number | null;
+}> {
+  const { data: csvData, error: downloadError } = await supabase.storage
+    .from("frodi-input")
+    .download(inputFile);
+
+  if (downloadError || !csvData) {
+    throw new Error(
+      `Download fallito per ${inputFile}: ${downloadError?.message}`,
+    );
+  }
+
+  const reader = csvData.stream().getReader();
+  const decoder = new TextDecoder();
+  const startDataRow = chunkNumber * CHUNK_SIZE + 1;
+  const endDataRow = startDataRow + CHUNK_SIZE - 1;
+
+  let buffer = "";
+  let headerLine = existingHeaderLine ?? "";
+  let headerSeen = !!existingHeaderLine;
+  let dataRowIndex = 0;
+  let chunkRows: string[] = [];
+  let hasMoreRows = false;
+
+  const processLine = (line: string): boolean => {
+    if (!line.trim()) return false;
+
+    if (!headerSeen) {
+      headerLine = line;
+      headerSeen = true;
+      return false;
+    }
+
+    dataRowIndex++;
+
+    if (dataRowIndex < startDataRow) return false;
+    if (dataRowIndex <= endDataRow) {
+      chunkRows.push(line);
+      return false;
+    }
+
+    hasMoreRows = true;
+    return true;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: !done });
+    }
+
+    const lines = buffer.split("\n");
+    buffer = done ? "" : lines.pop() || "";
+
+    for (const line of lines) {
+      if (processLine(line)) {
+        try {
+          await reader.cancel();
+        } catch (_cancelError) {
+          // ignore
+        }
+        return {
+          headerLine,
+          chunkRows,
+          isLastChunk: false,
+          totalRows: null,
+        };
+      }
+    }
+
+    if (done) break;
+  }
+
+  if (buffer.trim()) {
+    processLine(buffer.trim());
+  }
+
+  if (!headerLine) {
+    throw new Error(`File ${inputFile} vuoto o senza header`);
+  }
+
+  return {
     headerLine,
-    webHeaderLine,
-    appHeaderLine,
-    appTotalRows,
-    minContracts = 1,
-    maxContracts = 2,
-    source,
-  } = chunkState;
+    chunkRows,
+    isLastChunk: !hasMoreRows,
+    totalRows: dataRowIndex,
+  };
+}
 
-  const startRowIndex = chunkNumber * CHUNK_SIZE + 1; // +1 to skip header
-  const endRowIndex = Math.min((chunkNumber + 1) * CHUNK_SIZE, totalRows);
+async function isChunkCompleted(
+  jobId: string,
+  phase: "web" | "app",
+  chunkNumber: number,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from(JOB_CHUNKS_TABLE_NAME)
+    .select("id")
+    .eq("job_id", jobId)
+    .eq("phase", phase)
+    .eq("chunk_number", chunkNumber)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Verifica chunk completato fallita: ${error.message}`);
+  }
+
+  return !!data;
+}
+
+async function markChunkCompleted(
+  jobId: string,
+  phase: "web" | "app",
+  chunkNumber: number,
+): Promise<void> {
+  const { error } = await supabase
+    .from(JOB_CHUNKS_TABLE_NAME)
+    .insert({
+      job_id: jobId,
+      phase,
+      chunk_number: chunkNumber,
+    });
+
+  if (error) {
+    throw new Error(`Marcatura chunk completato fallita: ${error.message}`);
+  }
+}
+
+async function advanceJobAfterChunk(
+  job: CombinedJob,
+  isLastChunk: boolean,
+): Promise<{
+  status: "running" | "completed";
+  phase: string;
+  currentChunk: number;
+  nextAction: "continue" | "done";
+  message: string;
+}> {
+  const phase = job.phase;
+
+  if (!isLastChunk) {
+    const updatedJob = await updateJob(job.id, {
+      current_chunk: job.current_chunk + 1,
+      last_error: null,
+    });
+    return {
+      status: "running",
+      phase: updatedJob.phase,
+      currentChunk: updatedJob.current_chunk,
+      nextAction: "continue",
+      message: `Chunk ${
+        job.current_chunk + 1
+      } completato. Richiama action=continue per proseguire.`,
+    };
+  }
+
+  if (phase === "web") {
+    const updatedJob = await updateJob(job.id, {
+      phase: "app",
+      current_chunk: 0,
+      last_error: null,
+    });
+    return {
+      status: "running",
+      phase: updatedJob.phase,
+      currentChunk: updatedJob.current_chunk,
+      nextAction: "continue",
+      message:
+        "Fase WEB completata. Richiama action=continue per iniziare APP.",
+    };
+  }
+
+  await upsertStagingState({
+    status: "ready",
+    web_total_rows: job.web_total_rows,
+    app_total_rows: job.app_total_rows,
+    loaded_by_function: "elabora_frodi_storico_combined",
+    loaded_by_job_id: job.id,
+    loaded_at: new Date().toISOString(),
+  });
+
+  await updateJob(job.id, {
+    phase: "aggregation",
+    last_error: null,
+  });
+
+  await runFinalAggregation(
+    job.skip_email,
+    `${job.web_file}|${job.app_file}`,
+    job.min_contracts,
+    job.max_contracts,
+  );
+
+  await updateJob(job.id, {
+    status: "completed",
+    phase: "done",
+    last_error: null,
+  });
+
+  return {
+    status: "completed",
+    phase: "done",
+    currentChunk: job.current_chunk,
+    nextAction: "done",
+    message: "Job combined completato con successo",
+  };
+}
+
+function inferIsLastChunkFromJob(job: CombinedJob): boolean {
+  const totalRows = job.phase === "web"
+    ? job.web_total_rows
+    : job.app_total_rows;
+  if (!totalRows) return false;
+  return job.current_chunk + 1 >= Math.ceil(totalRows / CHUNK_SIZE);
+}
+
+async function processJobChunk(job: CombinedJob): Promise<{
+  status: "running" | "completed";
+  phase: string;
+  currentChunk: number;
+  nextAction: "continue" | "done";
+  message: string;
+}> {
+  const phase = job.phase;
+  const inputFile = phase === "app" ? job.app_file : job.web_file;
+  const headerLine = phase === "app"
+    ? job.app_header_line
+    : job.web_header_line;
+  const source: DataSource = phase === "app" ? "mobile_app" : "web";
+
+  if (phase === "aggregation") {
+    await runFinalAggregation(
+      job.skip_email,
+      `${job.web_file}|${job.app_file}`,
+      job.min_contracts,
+      job.max_contracts,
+    );
+    await updateJob(job.id, {
+      status: "completed",
+      phase: "done",
+      last_error: null,
+    });
+    return {
+      status: "completed",
+      phase: "done",
+      currentChunk: job.current_chunk,
+      nextAction: "done",
+      message: "Aggregazione finale completata",
+    };
+  }
 
   console.log(
-    `--- [${phase.toUpperCase()}] Chunk ${chunkNumber + 1}: righe ${startRowIndex.toLocaleString()} - ${endRowIndex.toLocaleString()} / ${totalRows.toLocaleString()} ---`
+    `--- [JOB ${job.id}] [${phase.toUpperCase()}] Chunk ${
+      job.current_chunk + 1
+    } ---`,
   );
 
   try {
-    const { data: csvData, error: downloadError } = await supabase.storage
-      .from("frodi-input")
-      .download(inputFile);
-    if (downloadError || !csvData) {
-      throw new Error(`Download fallito per chunk ${chunkNumber}: ${downloadError?.message}`);
+    if (
+      await isChunkCompleted(job.id, phase as "web" | "app", job.current_chunk)
+    ) {
+      console.log(
+        `↩️ Chunk ${
+          job.current_chunk + 1
+        } (${phase}) già completato, salto reimport e avanzo stato job.`,
+      );
+      return await advanceJobAfterChunk(job, inferIsLastChunkFromJob(job));
     }
 
-    const allRows = (await csvData.text()).trim().split("\n");
-    const chunkRows = allRows.slice(startRowIndex, endRowIndex + 1);
-
-    const header = parseCSVLine(headerLine);
+    const chunkData = await readChunkFromStorage(
+      inputFile,
+      job.current_chunk,
+      headerLine,
+    );
+    const header = parseCSVLine(chunkData.headerLine);
     const { idxMarketingId, idxContratto, idxCountries, idxStates, idxCities } =
       findColumnIndexes(header, source);
 
-    for (let i = 0; i < chunkRows.length; i += BATCH_SIZE) {
-      const batchRows = chunkRows.slice(i, Math.min(i + BATCH_SIZE, chunkRows.length));
+    for (let i = 0; i < chunkData.chunkRows.length; i += BATCH_SIZE) {
+      const batchRows = chunkData.chunkRows.slice(
+        i,
+        Math.min(i + BATCH_SIZE, chunkData.chunkRows.length),
+      );
       const batchToInsert = batchRows
         .filter((line) => line.trim())
         .map((line) => {
@@ -285,342 +769,232 @@ async function handleChunkProcessing(chunkState: ChunkState, skipEmail: boolean)
             geo_states: idxStates >= 0 ? row[idxStates] : "",
             geo_cities: idxCities >= 0 ? row[idxCities] : "",
             raw_line: line,
-            source: source,
+            source,
           };
         });
 
-      if (batchToInsert.length > 0) {
-        const { error: insertError } = await supabase.from(TEMP_TABLE_NAME).insert(batchToInsert);
-        if (insertError) {
-          throw new Error(`Errore DB nel chunk ${chunkNumber} (${phase}): ${insertError.message}`);
-        }
+      if (batchToInsert.length === 0) continue;
+
+      const { error: insertError } = await supabase.from(TEMP_TABLE_NAME)
+        .insert(batchToInsert);
+      if (insertError) {
+        throw new Error(
+          `Errore inserimento chunk ${
+            job.current_chunk + 1
+          } (${phase}): ${insertError.message}`,
+        );
       }
     }
 
-    console.log(`✓ [${phase.toUpperCase()}] Chunk ${chunkNumber + 1} importato.`);
-
-    const isLastChunk = endRowIndex >= totalRows;
-
-    if (!isLastChunk) {
-      // More chunks in the same phase
-      const nextChunkState: ChunkState = { ...chunkState, chunkNumber: chunkNumber + 1 };
-      console.log(`Avvio chunk ${chunkNumber + 2} (${phase})...`);
-      try {
-        const { error } = await supabase.functions.invoke(FUNCTION_NAME, {
-          body: { chunkState: nextChunkState, skip_email: skipEmail },
-        });
-        if (error) {
-          throw new Error(`Errore invocazione chunk ${chunkNumber + 2}: ${error.message}`);
-        }
-        console.log(`✓ Chunk ${chunkNumber + 2} avviato.`);
-      } catch (e) {
-        console.error(`❌ Fallimento critico nella catena chunk: ${e.message}`);
-        await salvaLogDB(supabase, {
-          timestamp: new Date().toISOString(),
-          status: "errore",
-          errore: `Fallimento catena chunk ${phase}: ${e.message}`,
-        });
-        throw e;
-      }
-    } else if (phase === 'web') {
-      // Last web chunk → transition to app phase (NO truncate)
-      console.log(`\n✅ Fase WEB completata. Transizione alla fase APP...`);
-      console.log(`   App file: ${appFile}, righe: ${appTotalRows.toLocaleString()}`);
-
-      const appChunkState: ChunkState = {
-        phase: 'app',
-        webFile,
-        appFile,
-        inputFile: appFile,
-        totalRows: appTotalRows,
-        chunkNumber: 0,
-        headerLine: appHeaderLine,
-        webHeaderLine,
-        appHeaderLine,
-        appTotalRows,
-        minContracts,
-        maxContracts,
-        source: 'mobile_app',
-      };
-
-      console.log("Avvio fase APP - chunk 1...");
-      try {
-        const { error } = await supabase.functions.invoke(FUNCTION_NAME, {
-          body: { chunkState: appChunkState, skip_email: skipEmail },
-        });
-        if (error) {
-          throw new Error(`Errore avvio fase APP: ${error.message}`);
-        }
-        console.log("✓ Fase APP avviata.");
-      } catch (e) {
-        console.error(`❌ Fallimento critico nell'avvio della fase APP: ${e.message}`);
-        await salvaLogDB(supabase, {
-          timestamp: new Date().toISOString(),
-          status: "errore",
-          errore: `Fallimento avvio fase APP: ${e.message}`,
-        });
-        throw e;
+    const jobPatch: Record<string, unknown> = { last_error: null };
+    if (phase === "web") {
+      jobPatch.web_header_line = chunkData.headerLine;
+      if (chunkData.totalRows !== null) {
+        jobPatch.web_total_rows = chunkData.totalRows;
       }
     } else {
-      // Last app chunk → invoke final aggregation
-      console.log("\n✅ Fase APP completata. Avvio aggregazione finale combined...");
-      const { error: aggError } = await supabase.functions.invoke(FUNCTION_NAME, {
-        body: {
-          skip_import: true,
-          skip_email: skipEmail,
-          minContracts,
-          maxContracts,
-        },
-      });
-      if (aggError) {
-        console.error(`❌ Errore durante l'invocazione aggregazione finale: ${aggError.message}`);
-      } else {
-        console.log("✓ Aggregazione finale combined avviata in background.");
+      jobPatch.app_header_line = chunkData.headerLine;
+      if (chunkData.totalRows !== null) {
+        jobPatch.app_total_rows = chunkData.totalRows;
       }
     }
+    const updatedJob = await updateJob(job.id, jobPatch);
 
-    return new Response(
-      JSON.stringify({
-        status: "success",
-        message: `[${phase.toUpperCase()}] Chunk ${chunkNumber + 1} processato.${isLastChunk && phase === 'app' ? ' Aggregazione finale avviata.' : ''}`,
-      }),
-      { status: 200 }
-    );
+    await markChunkCompleted(job.id, phase as "web" | "app", job.current_chunk);
+    return await advanceJobAfterChunk(updatedJob, chunkData.isLastChunk);
   } catch (error) {
-    console.error(`❌ ERRORE nel chunk ${chunkNumber + 1} (${phase}):`, error);
+    const message = error instanceof Error ? error.message : String(error);
+    await updateJob(job.id, {
+      status: "error",
+      last_error: message,
+    });
     await salvaLogDB(supabase, {
       timestamp: new Date().toISOString(),
       status: "errore",
-      errore: `Chunk ${chunkNumber + 1} (${phase}): ${error.message}`,
+      file_input: inputFile,
+      errore: `Job ${job.id} chunk ${
+        job.current_chunk + 1
+      } (${phase}): ${message}`,
     });
-    return new Response(
-      JSON.stringify({ status: "error", message: error.message }),
-      { status: 500 }
-    );
+    throw new Error(message);
   }
 }
 
-// ---------------------------------------------------------------------------
-// runFinalAggregation
-// ---------------------------------------------------------------------------
-
-/**
- * Runs the final combined aggregation after all web + app chunks have been imported.
- * Calls crea_output_storico_filtrato with source_filter: null to aggregate ALL sources,
- * then generates CSV with normalized columns and a "Canale" column (Web/App).
- */
 async function runFinalAggregation(
   skipEmail: boolean,
   inputFileHint?: string,
   minContracts: number = 1,
-  maxContracts: number | null = 2
+  maxContracts: number | null = 2,
 ) {
   const startTime = Date.now();
   console.log("--- Aggregazione Finale Combined ---");
-  const rangeLabel = maxContracts === null ? `${minContracts}+` : `${minContracts}-${maxContracts}`;
+  const rangeLabel = maxContracts === null
+    ? `${minContracts}+`
+    : `${minContracts}-${maxContracts}`;
   console.log(`[DEBUG] Filtro contratti: ${rangeLabel}`);
   console.log(`[DEBUG] Source filter: null (tutti i canali)`);
 
   try {
-    // Step 1: Call DB function to populate filtered results — source_filter: null for all sources
-    console.log(`\n[1/3] Popolamento tabella output filtrata (tutti i canali)...`);
+    console.log(
+      `\n[1/3] Popolamento tabella output filtrata (tutti i canali)...`,
+    );
     const rpc1StartTime = Date.now();
 
-    const { data: rpcData, error: rpcError } = await supabase.rpc(
-      'crea_output_storico_filtrato',
+    const { error: rpcError } = await supabase.rpc(
+      "crea_output_storico_filtrato",
       {
         min_contracts: minContracts,
         max_contracts: maxContracts,
         source_filter: null,
-      }
+      },
     );
 
     const rpc1Duration = Date.now() - rpc1StartTime;
     console.log(`[DEBUG] RPC duration: ${rpc1Duration}ms`);
 
     if (rpcError) {
-      throw new Error(`Errore RPC 'crea_output_storico_filtrato': ${rpcError.message}`);
+      throw new Error(
+        `Errore RPC 'crea_output_storico_filtrato': ${rpcError.message}`,
+      );
     }
-    console.log(`✓ Tabella 'storico_output_temp' popolata in ${rpc1Duration}ms`);
+    console.log(
+      `✓ Tabella 'storico_output_temp' popolata in ${rpc1Duration}ms`,
+    );
 
-    // Step 2: Count unique devices
     console.log(`\n[2/3] Conteggio device unici...`);
-    const rpc2StartTime = Date.now();
-
-    const { data: countData, error: countError } = await supabase.rpc('conta_device_unici_output');
-    const rpc2Duration = Date.now() - rpc2StartTime;
-
+    const { data: countData, error: countError } = await supabase.rpc(
+      "conta_device_unici_output",
+    );
     if (countError) {
-      throw new Error(`Errore RPC 'conta_device_unici_output': ${countError.message}`);
+      throw new Error(
+        `Errore RPC 'conta_device_unici_output': ${countError.message}`,
+      );
     }
 
     const uniqueDeviceCount = countData[0].count;
-    console.log(`✓ ${uniqueDeviceCount.toLocaleString()} device unici in ${rpc2Duration}ms`);
+    console.log(`✓ ${uniqueDeviceCount.toLocaleString()} device unici`);
 
-    // Step 3: Generate combined CSV with normalized columns + Canale
     console.log(`\n[3/3] Generazione CSV combined (con colonna Canale)...`);
-    const csvStartTime = Date.now();
+    const contractRange = maxContracts === null
+      ? `${minContracts}plus`
+      : `${minContracts}-${maxContracts}`;
+    const outputFile = `output_storico_combined_${contractRange}-contratti_${
+      new Date().toISOString().split("T")[0]
+    }.csv`;
 
-    const contractRange = maxContracts === null ? `${minContracts}plus` : `${minContracts}-${maxContracts}`;
-    const outputFile = `output_storico_combined_${contractRange}-contratti_${new Date().toISOString().split("T")[0]}.csv`;
-
-    // Start CSV with fixed normalized header
-    const chunks: Uint8Array[] = [new TextEncoder().encode(OUTPUT_HEADER + "\n")];
-
+    const chunks: Uint8Array[] = [
+      new TextEncoder().encode(OUTPUT_HEADER + "\n"),
+    ];
     let offset = 0;
-    const FETCH_BATCH = 1000; // Supabase API batch size
+    const FETCH_BATCH = 1000;
     let outputRows = 0;
-    let batchCount = 0;
 
     while (true) {
-      const batchStartTime = Date.now();
       const { data: batchData, error: fetchError } = await supabase
-        .from('storico_output_temp')
-        .select('marketing_id, contratto, geo_countries, geo_states, geo_cities, source')
-        .order('id')
+        .from("storico_output_temp")
+        .select(
+          "marketing_id, contratto, geo_countries, geo_states, geo_cities, source",
+        )
+        .order("id")
         .range(offset, offset + FETCH_BATCH - 1);
 
-      const batchDuration = Date.now() - batchStartTime;
-
       if (fetchError) {
-        throw new Error(`Errore fetch da 'storico_output_temp': ${fetchError.message}`);
+        throw new Error(
+          `Errore fetch da 'storico_output_temp': ${fetchError.message}`,
+        );
       }
 
       if (!batchData || batchData.length === 0) {
-        console.log(`[DEBUG] No more data at offset ${offset}. Total batches: ${batchCount}`);
         break;
       }
 
-      // Build CSV lines with normalized columns + Canale
       const csvLines = batchData
         .map((row: any) => {
-          const canale = row.source === 'mobile_app' ? 'App' : 'Web';
-          // Escape fields that may contain commas
+          const canale = row.source === "mobile_app" ? "App" : "Web";
           const escape = (v: string) => {
-            if (!v) return '';
-            if (v.includes(',') || v.includes('"') || v.includes('\n')) {
+            if (!v) return "";
+            if (v.includes(",") || v.includes('"') || v.includes("\n")) {
               return `"${v.replace(/"/g, '""')}"`;
             }
             return v;
           };
           return [
-            escape(row.marketing_id || ''),
-            escape(row.contratto || ''),
-            escape(row.geo_countries || ''),
-            escape(row.geo_states || ''),
-            escape(row.geo_cities || ''),
+            escape(row.marketing_id || ""),
+            escape(row.contratto || ""),
+            escape(row.geo_countries || ""),
+            escape(row.geo_states || ""),
+            escape(row.geo_cities || ""),
             canale,
-          ].join(',') + '\n';
+          ].join(",") + "\n";
         })
-        .join('');
+        .join("");
 
       chunks.push(new TextEncoder().encode(csvLines));
       outputRows += batchData.length;
-      batchCount++;
-
-      // Log progress every 10 batches (10k rows)
-      if (batchCount % 10 === 0) {
-        console.log(
-          `[DEBUG] ${outputRows.toLocaleString()} righe in ${batchCount} batch. Last batch: ${batchDuration}ms`
-        );
-      }
-
       offset += batchData.length;
 
-      if (batchData.length < FETCH_BATCH) {
-        console.log(
-          `[DEBUG] Ultimo batch (${batchCount}): ${batchData.length} righe in ${batchDuration}ms`
-        );
-        break;
-      }
+      if (batchData.length < FETCH_BATCH) break;
     }
-
-    const csvDuration = Date.now() - csvStartTime;
-    console.log(
-      `[DEBUG] CSV generato in ${csvDuration}ms. Batch: ${batchCount}, Righe: ${outputRows.toLocaleString()}`
-    );
 
     const stats = {
       idValidi: uniqueDeviceCount,
       righeElaborate: outputRows,
     };
 
-    console.log(`✓ ${outputRows.toLocaleString()} righe nel CSV combined output`);
-
     const csvBlob = new Blob(chunks);
     const csvSizeMB = (csvBlob.size / 1024 / 1024).toFixed(2);
-    console.log(`✓ CSV generato: ${csvSizeMB} MB`);
-
-    // Compress if > 5 MB
     const shouldCompress = csvBlob.size > 5 * 1024 * 1024;
+
     let finalBlob: Blob;
     let finalFileName: string;
     let finalSizeMB: string;
 
     if (shouldCompress) {
-      console.log(`🗜️ Compressione in ZIP (file > 5 MB)...`);
       const csvBuffer = await csvBlob.arrayBuffer();
-      const csvFileNameInsideZip = outputFile.replace('.csv', '') + '.csv';
+      const csvFileNameInsideZip = outputFile.replace(".csv", "") + ".csv";
       const zipped = zipSync(
         { [csvFileNameInsideZip]: new Uint8Array(csvBuffer) },
-        { level: 6 }
+        { level: 6 },
       );
       const zipBlob = new Blob([zipped]);
       finalBlob = zipBlob;
-      finalFileName = outputFile.replace('.csv', '.zip');
+      finalFileName = outputFile.replace(".csv", ".zip");
       finalSizeMB = (zipBlob.size / 1024 / 1024).toFixed(2);
-      console.log(
-        `✓ ZIP creato: ${finalSizeMB} MB (riduzione: ${((1 - zipBlob.size / csvBlob.size) * 100).toFixed(1)}%)`
-      );
     } else {
-      console.log(`✓ File piccolo (< 5 MB), CSV diretto senza compressione`);
       finalBlob = csvBlob;
       finalFileName = outputFile;
       finalSizeMB = csvSizeMB;
     }
 
-    // Extract period from input filename hint or storage
     let periodo = "Dati Storici Combined";
     if (inputFileHint) {
       const dateMatch = inputFileHint.match(/(\d{8})-(\d{8})/);
       if (dateMatch) {
         const startDate = new Date(
-          dateMatch[1].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3')
+          dateMatch[1].replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3"),
         );
         const endDate = new Date(
-          dateMatch[2].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3')
+          dateMatch[2].replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3"),
         );
-        periodo = `${startDate.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })} - ${endDate.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
-      }
-    } else {
-      // Try to infer period from storage files
-      const { data: files } = await supabase.storage
-        .from("frodi-input")
-        .list("", { sortBy: { column: "created_at", order: "desc" } });
-      const webCsvFile = files?.find(
-        (f) =>
-          f.name.toLowerCase().includes("storico") &&
-          f.name.toLowerCase().endsWith(".csv") &&
-          !f.name.toLowerCase().includes("app")
-      );
-      if (webCsvFile) {
-        const dateMatch = webCsvFile.name.match(/(\d{8})-(\d{8})/);
-        if (dateMatch) {
-          const startDate = new Date(
-            dateMatch[1].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3')
-          );
-          const endDate = new Date(
-            dateMatch[2].replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3')
-          );
-          periodo = `${startDate.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })} - ${endDate.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
-        }
+        periodo = `${
+          startDate.toLocaleDateString("it-IT", {
+            day: "numeric",
+            month: "long",
+            year: "numeric",
+          })
+        } - ${
+          endDate.toLocaleDateString("it-IT", {
+            day: "numeric",
+            month: "long",
+            year: "numeric",
+          })
+        }`;
       }
     }
 
     const sourceLabel = "Web + App";
 
     if (stats.idValidi === 0) {
-      console.log("✅ Nessun device trovato. Invio notifica.");
       if (!skipEmail) {
         await inviaEmailStoricoConLink(
           emailRecipients,
@@ -633,7 +1007,7 @@ async function runFinalAggregation(
           periodo,
           sourceLabel,
           undefined,
-          contractRange
+          contractRange,
         );
       }
     } else {
@@ -641,15 +1015,13 @@ async function runFinalAggregation(
         supabase,
         "frodi-output",
         finalFileName,
-        finalBlob
+        finalBlob,
       );
-      console.log(`✓ File salvato: ${fileUrl}`);
 
       if (!skipEmail) {
-        const fileContent =
-          finalSizeMB && parseFloat(finalSizeMB) < 10
-            ? new Uint8Array(await finalBlob.arrayBuffer())
-            : undefined;
+        const fileContent = parseFloat(finalSizeMB) < 10
+          ? new Uint8Array(await finalBlob.arrayBuffer())
+          : undefined;
 
         await inviaEmailStoricoConLink(
           emailRecipients,
@@ -662,9 +1034,8 @@ async function runFinalAggregation(
           periodo,
           sourceLabel,
           fileContent,
-          contractRange
+          contractRange,
         );
-        console.log("✓ Email inviata con successo.");
       }
     }
 
@@ -677,10 +1048,10 @@ async function runFinalAggregation(
       righe_elaborate: stats.righeElaborate,
     });
 
-    const elapsed = Date.now() - startTime;
-    console.log(`\n✅ COMBINED COMPLETATO in ${elapsed}ms\n`);
+    console.log(`\n✅ COMBINED COMPLETATO in ${Date.now() - startTime}ms\n`);
   } catch (error) {
-    console.error("❌ ERRORE nell'aggregazione finale combined:", error);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("❌ ERRORE nell'aggregazione finale combined:", message);
     await salvaLogDB(supabase, {
       timestamp: new Date().toISOString(),
       status: "errore",
@@ -688,45 +1059,38 @@ async function runFinalAggregation(
       file_output: "nessuno",
       id_validi: 0,
       righe_elaborate: 0,
-      errore: `Aggregazione finale combined: ${error.message}`,
+      errore: `Aggregazione finale combined: ${message}`,
     });
-    throw error;
+    throw new Error(message);
   }
 }
 
-// ---------------------------------------------------------------------------
-// findOrPrepareInputFile
-// ---------------------------------------------------------------------------
-
-/**
- * Finds the latest "storico" CSV in storage for the given source,
- * or prepares it from GCS (download ZIP, extract CSV, upload) if not found.
- *
- * @param source - 'web' or 'mobile_app'
- * @returns Filename of the CSV in frodi-input storage
- */
-async function findOrPrepareInputFile(source: 'web' | 'mobile_app'): Promise<string> {
-  console.log(`\n[findOrPrepareInputFile] Ricerca CSV su Supabase Storage (source: ${source})...`);
+async function findOrPrepareInputFile(
+  source: "web" | "mobile_app",
+): Promise<string> {
+  console.log(
+    `\n[findOrPrepareInputFile] Ricerca CSV su Supabase Storage (source: ${source})...`,
+  );
 
   const { data: files, error: listError } = await supabase.storage
     .from("frodi-input")
     .list("", { sortBy: { column: "created_at", order: "desc" } });
 
-  if (listError) throw new Error(`Errore lettura Storage: ${listError.message}`);
+  if (listError) {
+    throw new Error(`Errore lettura Storage: ${listError.message}`);
+  }
 
-  // Helper: does filename match source?
   const matchesSource = (filename: string): boolean => {
-    const hasApp =
-      filename.toLowerCase().includes('app') ||
-      filename.toLowerCase().includes('_app_');
-    return source === 'mobile_app' ? hasApp : !hasApp;
+    const hasApp = filename.toLowerCase().includes("app") ||
+      filename.toLowerCase().includes("_app_");
+    return source === "mobile_app" ? hasApp : !hasApp;
   };
 
   const csvFile = files?.find(
     (f) =>
       f.name.toLowerCase().includes("storico") &&
       f.name.toLowerCase().endsWith(".csv") &&
-      matchesSource(f.name)
+      matchesSource(f.name),
   );
 
   if (csvFile) {
@@ -734,29 +1098,35 @@ async function findOrPrepareInputFile(source: 'web' | 'mobile_app'): Promise<str
     return csvFile.name;
   }
 
-  console.log(`⚠️ CSV non trovato in storage per source '${source}', preparo da GCS...`);
+  console.log(
+    `⚠️ CSV non trovato in storage per source '${source}', preparo da GCS...`,
+  );
 
   const gcsFile = await trovaFileStorico(gcsBucket, gcsKeyJson, source);
 
-  if (gcsFile.tipo === 'csv') {
-    // It's a plain CSV on GCS: download and upload directly
-    console.log(`✓ CSV STORICO trovato su GCS: ${gcsFile.file}`);
-    const csvData = await scaricaFileBinario(gcsBucket, gcsFile.file, gcsKeyJson);
-    const csvFileName = gcsFile.file.includes('/') ? gcsFile.file.split('/').pop()! : gcsFile.file;
+  if (gcsFile.tipo === "csv") {
+    const csvData = await scaricaFileBinario(
+      gcsBucket,
+      gcsFile.file,
+      gcsKeyJson,
+    );
+    const csvFileName = gcsFile.file.includes("/")
+      ? gcsFile.file.split("/").pop()!
+      : gcsFile.file;
     const storedFileName = `storico_${csvFileName}`;
     const { error: uploadError } = await supabase.storage
       .from("frodi-input")
-      .upload(storedFileName, csvData, { contentType: "text/csv", upsert: true });
-    if (uploadError) throw new Error(`Errore upload CSV da GCS: ${uploadError.message}`);
-    console.log(`✓ CSV salvato su Supabase Storage: ${storedFileName}`);
+      .upload(storedFileName, csvData, {
+        contentType: "text/csv",
+        upsert: true,
+      });
+    if (uploadError) {
+      throw new Error(`Errore upload CSV da GCS: ${uploadError.message}`);
+    }
     return storedFileName;
   }
 
-  // It's a ZIP: download, extract, upload CSV
-  console.log(`✓ ZIP STORICO trovato su GCS: ${gcsFile.file}`);
   const zipData = await scaricaFileBinario(gcsBucket, gcsFile.file, gcsKeyJson);
-  console.log(`✓ ZIP scaricato: ${(zipData.length / 1024 / 1024).toFixed(2)} MB`);
-
   const unzipped = unzipSync(zipData);
   let csvFileName: string | null = null;
   let csvContent: Uint8Array | null = null;
@@ -769,15 +1139,70 @@ async function findOrPrepareInputFile(source: 'web' | 'mobile_app'): Promise<str
     }
   }
 
-  if (!csvContent || !csvFileName) throw new Error("Nessun CSV trovato nello ZIP");
-  console.log(`✓ CSV estratto dallo ZIP: ${csvFileName}`);
+  if (!csvContent || !csvFileName) {
+    throw new Error("Nessun CSV trovato nello ZIP");
+  }
 
   const storedFileName = `storico_${csvFileName}`;
   const { error: uploadError } = await supabase.storage
     .from("frodi-input")
-    .upload(storedFileName, csvContent, { contentType: "text/csv", upsert: true });
-  if (uploadError) throw new Error(`Errore upload CSV estratto: ${uploadError.message}`);
+    .upload(storedFileName, csvContent, {
+      contentType: "text/csv",
+      upsert: true,
+    });
+  if (uploadError) {
+    throw new Error(`Errore upload CSV estratto: ${uploadError.message}`);
+  }
 
-  console.log(`✓ CSV salvato su Supabase Storage: ${storedFileName}`);
+  return storedFileName;
+}
+
+async function prepareStorageFile(input: HistoricalInputFile): Promise<string> {
+  if (input.tipo === "csv") {
+    const csvData = await scaricaFileBinario(gcsBucket, input.file, gcsKeyJson);
+    const csvFileName = input.file.includes("/")
+      ? input.file.split("/").pop()!
+      : input.file;
+    const storedFileName = `storico_${csvFileName}`;
+    const { error: uploadError } = await supabase.storage
+      .from("frodi-input")
+      .upload(storedFileName, csvData, {
+        contentType: "text/csv",
+        upsert: true,
+      });
+    if (uploadError) {
+      throw new Error(`Errore upload CSV da GCS: ${uploadError.message}`);
+    }
+    return storedFileName;
+  }
+
+  const zipData = await scaricaFileBinario(gcsBucket, input.file, gcsKeyJson);
+  const unzipped = unzipSync(zipData);
+  let csvFileName: string | null = null;
+  let csvContent: Uint8Array | null = null;
+
+  for (const [fileName, fileData] of Object.entries(unzipped)) {
+    if (fileName.toLowerCase().endsWith(".csv")) {
+      csvFileName = fileName;
+      csvContent = fileData as Uint8Array;
+      break;
+    }
+  }
+
+  if (!csvContent || !csvFileName) {
+    throw new Error("Nessun CSV trovato nello ZIP");
+  }
+
+  const storedFileName = `storico_${csvFileName}`;
+  const { error: uploadError } = await supabase.storage
+    .from("frodi-input")
+    .upload(storedFileName, csvContent, {
+      contentType: "text/csv",
+      upsert: true,
+    });
+  if (uploadError) {
+    throw new Error(`Errore upload CSV estratto: ${uploadError.message}`);
+  }
+
   return storedFileName;
 }
