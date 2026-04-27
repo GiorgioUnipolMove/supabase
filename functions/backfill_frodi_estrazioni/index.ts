@@ -309,6 +309,7 @@ async function upsertRows(
     const slice = rows.slice(i, i + BATCH_SIZE).map((r) => ({
       marketing_id: r.marketingId,
       contratto: r.contratto.toUpperCase(),
+      cf: r.cf?.trim() || null,
       canale: file.canale,
       geo_countries: r.countries || null,
       geo_states: r.states || null,

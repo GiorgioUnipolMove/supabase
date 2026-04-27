@@ -42,6 +42,7 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   const header = parseCSVLine(headerLine);
   let colMarketingId = null;
   let colContratto = null;
+  let colCf = null;
   let colCountries = null;
   let colStates = null;
   let colCities = null;
@@ -52,6 +53,9 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     }
     if (colLower.includes("telepedaggio") && colLower.includes("contratto") || colLower.includes("evar186")) {
       colContratto = col;
+    }
+    if (colLower.includes("evar149") || colLower.includes("user cf") || colLower.includes("user fiscal code")) {
+      colCf = col;
     }
     if (colLower.includes("geosegmentation countries") || colLower === "countries") {
       colCountries = col;
@@ -68,6 +72,7 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   }
   const idxMarketingId = header.indexOf(colMarketingId);
   const idxContratto = header.indexOf(colContratto);
+  const idxCf = colCf ? header.indexOf(colCf) : -1;
   const idxCountries = colCountries ? header.indexOf(colCountries) : -1;
   const idxStates = colStates ? header.indexOf(colStates) : -1;
   const idxCities = colCities ? header.indexOf(colCities) : -1;
@@ -80,10 +85,11 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     const marketingId = row[idxMarketingId]?.trim() || "";
     const contratto = row[idxContratto]?.trim() || "";
     if (marketingId && contratto) {
+      const cf = idxCf >= 0 ? (row[idxCf]?.trim() || "") : "";
       const countries = idxCountries >= 0 ? (row[idxCountries]?.trim() || "") : "";
       const states = idxStates >= 0 ? (row[idxStates]?.trim() || "") : "";
       const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
-      righeAll.push({ marketingId, contratto, countries, states, cities });
+      righeAll.push({ marketingId, contratto, cf, countries, states, cities });
       if (!idContratti.has(marketingId)) {
         idContratti.set(marketingId, new Set());
         righePerID.set(marketingId, []);
@@ -141,6 +147,7 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   const header = parseCSVLine(headerLine);
   let colMarketingId = null;
   let colContratto = null;
+  let colCf = null;
   let colCountries = null;
   let colStates = null;
   let colCities = null;
@@ -151,6 +158,9 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     }
     if (colLower.includes("telepedaggio") && colLower.includes("contratto") || colLower.includes("evar186")) {
       colContratto = col;
+    }
+    if (colLower.includes("evar149") || colLower.includes("user cf") || colLower.includes("user fiscal code")) {
+      colCf = col;
     }
     if (colLower.includes("geosegmentation countries") || colLower === "countries") {
       colCountries = col;
@@ -167,12 +177,14 @@ export function filtraCSV(contenutoCsv, nMinimo) {
   }
   const idxMarketingId = header.indexOf(colMarketingId);
   const idxContratto = header.indexOf(colContratto);
+  const idxCf = colCf ? header.indexOf(colCf) : -1;
   const idxCountries = colCountries ? header.indexOf(colCountries) : -1;
   const idxStates = colStates ? header.indexOf(colStates) : -1;
   const idxCities = colCities ? header.indexOf(colCities) : -1;
   console.log(`\n✓ Colonne trovate:`);
   console.log(`  - Marketing ID: ${colMarketingId}`);
   console.log(`  - Contratto: ${colContratto}`);
+  console.log(`  - CF: ${colCf || "NON TROVATA"}`);
   // Import la funzione di hash dal modulo deduplication
   // Oppure inline qui:
   const generateHash = async (mktId, contratto)=>{
@@ -195,11 +207,12 @@ export function filtraCSV(contenutoCsv, nMinimo) {
     const marketingId = row[idxMarketingId]?.trim() || "";
     const contratto = row[idxContratto]?.trim() || "";
     if (!marketingId || !contratto) continue;
+    const cf = idxCf >= 0 ? (row[idxCf]?.trim() || "") : "";
     const countries = idxCountries >= 0 ? (row[idxCountries]?.trim() || "") : "";
     const states = idxStates >= 0 ? (row[idxStates]?.trim() || "") : "";
     const cities = idxCities >= 0 ? (row[idxCities]?.trim() || "") : "";
     // Salva SEMPRE la riga grezza in righeAll (per frodi_estrazioni)
-    righeAll.push({ marketingId, contratto, countries, states, cities });
+    righeAll.push({ marketingId, contratto, cf, countries, states, cities });
     // Genera hash
     const contractHash = await generateHash(marketingId, contratto);
     // Controlla se è duplicato

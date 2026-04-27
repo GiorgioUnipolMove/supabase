@@ -33,6 +33,7 @@ export function parseCSVLine(line: string): string[] {
 export interface ParsedRow {
   marketingId: string;
   contratto: string;
+  cf: string;
   countries: string;
   states: string;
   cities: string;
@@ -43,7 +44,7 @@ export function extractRowsFromCsv(csv: string): ParsedRow[] {
   if (lines.length < 2) return [];
   const header = parseCSVLine(lines[0]);
 
-  let iMkt = -1, iCtr = -1, iCountries = -1, iStates = -1, iCities = -1;
+  let iMkt = -1, iCtr = -1, iCf = -1, iCountries = -1, iStates = -1, iCities = -1;
   header.forEach((col, idx) => {
     const cl = col.toLowerCase();
     if (
@@ -60,6 +61,13 @@ export function extractRowsFromCsv(csv: string): ParsedRow[] {
         cl.includes("order id") || cl.includes("evar17")
       )
     ) iCtr = idx;
+    if (
+      iCf === -1 && (
+        cl.includes("evar149") ||
+        cl.includes("user cf") ||
+        cl.includes("user fiscal code")
+      )
+    ) iCf = idx;
     if (
       iCountries === -1 &&
       (cl.includes("geosegmentation countries") || cl === "countries")
@@ -87,6 +95,7 @@ export function extractRowsFromCsv(csv: string): ParsedRow[] {
     rows.push({
       marketingId,
       contratto,
+      cf: iCf >= 0 ? (row[iCf] || "").trim() : "",
       countries: iCountries >= 0 ? (row[iCountries] || "").trim() : "",
       states: iStates >= 0 ? (row[iStates] || "").trim() : "",
       cities: iCities >= 0 ? (row[iCities] || "").trim() : "",

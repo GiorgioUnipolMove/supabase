@@ -10,6 +10,7 @@
 export interface RigaEstrazione {
   marketingId: string;
   contratto: string;
+  cf?: string;
   countries?: string;
   states?: string;
   cities?: string;
@@ -57,6 +58,7 @@ export async function saveFrodiEstrazioni(
   canale: "web" | "app" | "daily",
   extractionDate: string,
   sourceFile: string,
+  runId: number | null = null,
 ): Promise<number> {
   if (!righe.length) {
     console.log("ℹ️ frodi_estrazioni: nessuna riga da salvare");
@@ -74,12 +76,14 @@ export async function saveFrodiEstrazioni(
     const slice = righe.slice(i, i + BATCH).map((r) => ({
       marketing_id: r.marketingId,
       contratto: r.contratto.toUpperCase(),
+      cf: r.cf?.trim() || null,
       canale,
       geo_countries: r.countries || null,
       geo_states: r.states || null,
       geo_cities: r.cities || null,
       extraction_date: extractionDate,
       source_file: sourceFile || null,
+      run_id: runId,
     }));
 
     const { error } = await supabase

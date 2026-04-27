@@ -116,7 +116,7 @@ Output: Email (Resend) + GCS Storage
 | `frodi_lookup_jobs` | Stato job per lookup | Service role only |
 | `frodi_lookup_job_chunks` | Chunk completati per lookup | Service role only |
 | `frodi_staging_state` | Stato del dataset storico caricato in `storico_temp` | Service role only |
-| `frodi_estrazioni` | Storico rolling 30gg delle estrazioni grezze (web/app/daily) per analisi ad-hoc via SQL | Service role only |
+| `frodi_estrazioni` | Storico rolling 30gg delle estrazioni grezze (web/app/daily) per analisi ad-hoc via SQL. Include `cf` (codice fiscale, evar149) per analisi parallele device/CF | Service role only |
 | `frodi_backfill_jobs` | Stato job per backfill_frodi_estrazioni (1 file GCS per invocazione) | Service role only |
 
 ### Funzioni principali
@@ -200,3 +200,6 @@ DEDUPLICATION_ENABLED         # Solo elabora_frodi_gcs
 | 2026-03-30 | Reuse automatico di `storico_temp` tramite fingerprint GCS e stato staging condiviso | elabora_frodi_storico_combined + elabora_frodi_lookup + DB |
 | 2026-04-21 | Nuova tabella `frodi_estrazioni` (rolling 30gg) popolata da bisettimanale + daily; drop di `filtra_storico_1_2_contratti`, `insert_processed_contract`, `is_contract_processed` (orfane) | DB + bisettimanale + gcs |
 | 2026-04-21 | Nuova edge function `backfill_frodi_estrazioni` (job-based, 1 file GCS per invocazione) + tabella `frodi_backfill_jobs`; rimpiazza lo script locale | backfill_frodi_estrazioni + DB + scripts |
+| 2026-04-27 | Aggiunta colonna `cf` (evar149) a `frodi_estrazioni` + parsing in bisettimanale, daily e backfill. Match keyword: `evar149` / `user cf` (app) / `user fiscal code` (web). Output email/CSV invariato — CF resta in DB per future analisi parallele device/CF | DB + bisettimanale + gcs + backfill |
+| 2026-04-27 | Refactor bisettimanale a flow DB-based: analisi spostata da TS in-memory a SQL function `frodi_get_suspect_devices(p_extraction_date, p_min_contratti, p_canali[])`. Aggiunti: log start/update con `run_id` propagato a `frodi_estrazioni.run_id`, ingestion per-canale isolata in try/catch, stats calcolate dal result set SQL. Output email/CSV byte-per-byte identico al pre-refactor. `filtraCSVBisettimanale` deprecato (rimuovere dopo 2026-05-15) | DB + bisettimanale |
+| 2026-04-27 | Aggiunta analisi cluster CF nella bisettimanale: nuova SQL function `frodi_get_suspect_cf(p_extraction_date, p_min_contratti, p_canali[])` (raggruppa per cf, anche cross-canale web+app). CSV output unificato con colonne `Marketing Cloud ID, Telepedaggio Contratto, Canale, CF Hash, Countries, States, Cities, Tipo Sospetto` (device \| cf). Email con due sezioni stats (device + CF) | DB + bisettimanale |

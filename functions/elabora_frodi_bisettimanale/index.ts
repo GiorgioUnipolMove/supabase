@@ -1,10 +1,13 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-// Import moduli
 import { trovaCsvPerCanale, leggiDaGCS } from "./gcs.ts";
-import { filtraCSVBisettimanale } from "./csv.ts";
-import { salvaInSupabaseStorage, salvaLogDB } from "./supabase.ts";
+import { parsaRigheCSV, type RigaNormalizzata } from "./csv.ts";
+import {
+  salvaInSupabaseStorage,
+  salvaLogDBStart,
+  salvaLogDBUpdate,
+} from "./supabase.ts";
 import { inviaEmailResend, extractDateRangeFromFilename } from "./email.ts";
 import {
   cleanupFrodiEstrazioni,
@@ -12,7 +15,6 @@ import {
   saveFrodiEstrazioni,
 } from "./frodi_estrazioni.ts";
 
-// Environment variables
 const sbUrl = Deno.env.get("SB_URL")!;
 const sbServiceRoleKey = Deno.env.get("SB_SERVICE_ROLE_KEY")!;
 const gcsBucket = Deno.env.get("GCS_BUCKET")!;
@@ -23,31 +25,32 @@ const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!
   .split(",")
   .filter((e) => e.trim());
 
-// Soglia fissa: >= N_MINIMO+1 contratti
+// Soglia: contratti.size > N_MINIMO  →  effettiva >= N_MINIMO+1
 const N_MINIMO = 2;
 
 const supabase = createClient(sbUrl, sbServiceRoleKey);
 
-/**
- * Rileva se la richiesta viene dal cron-job.org e estrae parametri
- */
+interface SuspectRow {
+  marketing_id: string;
+  contratto: string;
+  canale: string;
+  cf: string | null;
+  geo_countries: string | null;
+  geo_states: string | null;
+  geo_cities: string | null;
+}
+
 async function parseRequestBody(req: Request): Promise<{ isCron: boolean; skipEmail: boolean }> {
   try {
     const contentType = req.headers.get("content-type");
     if (!contentType || !contentType.includes("application/json")) {
       return { isCron: false, skipEmail: false };
     }
-
     const bodyText = await req.text();
     const body = JSON.parse(bodyText);
-
     const isCron = !!body.trigger;
     const skipEmail = body.skip_email === true;
-
-    if (isCron) {
-      console.log("✅ Richiesta dal CRON-JOB rilevata");
-    }
-
+    if (isCron) console.log("✅ Richiesta dal CRON-JOB rilevata");
     return { isCron, skipEmail };
   } catch (error) {
     console.warn("⚠️ Errore parsing body:", error);
@@ -56,324 +59,328 @@ async function parseRequestBody(req: Request): Promise<{ isCron: boolean; skipEm
 }
 
 /**
- * Handler principale - ELABORAZIONE BI-SETTIMANALE
- *
- * Caratteristiche:
- * - Ultimi 7 giorni (gestito da Adobe Analytics nel CSV)
- * - Soglia >= N_MINIMO+1 contratti
- * - NO deduplicazione tra lunedì/giovedì
- * - Include campi geografici nell'output
+ * Ingestion per singolo canale: trova file → legge GCS → parsa righe → save in DB.
+ * In try/catch isolato per tolleranza ai fallimenti per canale (se app fallisce,
+ * web continua e l'analisi gira comunque sui dati disponibili).
  */
+async function ingestChannel(
+  canale: 'web' | 'app',
+  runId: number | null,
+): Promise<{ file: string; extractionDate: string | null; righe: RigaNormalizzata[] }> {
+  try {
+    const file = await trovaCsvPerCanale(gcsBucket, gcsKeyJson, canale) || "";
+    if (!file) {
+      console.log(`ℹ️ Nessun file trovato per canale=${canale}`);
+      return { file: "", extractionDate: null, righe: [] };
+    }
+    console.log(`✓ File ${canale.toUpperCase()}: ${file}`);
+
+    const csv = await leggiDaGCS(gcsBucket, file, gcsKeyJson);
+    const righe = parsaRigheCSV(csv, canale);
+    const extractionDate = extractionDateFromFilename(file);
+
+    await saveFrodiEstrazioni(supabase, righe, canale, extractionDate, file, runId);
+
+    return { file, extractionDate, righe };
+  } catch (err) {
+    console.error(`❌ Ingestion ${canale} fallita:`, (err as Error).message);
+    return { file: "", extractionDate: null, righe: [] };
+  }
+}
+
+/**
+ * Build CSV unificato: device sospetti + CF sospetti, distinguibili dalla colonna
+ * "Tipo Sospetto" (ultima). CF Hash sempre incluso (per device è info aggiuntiva,
+ * per cf è la chiave di clustering visiva — utile per cross-canale).
+ */
+function buildCsvUnified(deviceRows: SuspectRow[], cfRows: SuspectRow[]): string {
+  const header = `"Marketing Cloud ID","Telepedaggio Contratto","Canale","CF Hash","GeoSegmentation Countries","GeoSegmentation States","Cities","Tipo Sospetto"`;
+  if (deviceRows.length === 0 && cfRows.length === 0) return header;
+
+  const escape = (val: string | null) => `"${(val || "").replace(/"/g, '""')}"`;
+
+  const buildRow = (r: SuspectRow, tipo: 'device' | 'cf') =>
+    [
+      escape(r.marketing_id),
+      escape(r.contratto.toUpperCase()),
+      escape(r.canale),
+      escape(r.cf),
+      escape(r.geo_countries),
+      escape(r.geo_states),
+      escape(r.geo_cities),
+      escape(tipo),
+    ].join(",");
+
+  const dataRows = [
+    ...deviceRows.map((r) => buildRow(r, 'device')),
+    ...cfRows.map((r) => buildRow(r, 'cf')),
+  ];
+
+  return [header, ...dataRows].join("\n");
+}
+
+/**
+ * Stats device sospetti (totale + per canale).
+ * idValidi = device unici (per canale) sospetti.
+ * righeElaborate = righe totali (1 per contratto).
+ */
+function computeStats(rows: SuspectRow[]) {
+  const uniqueDevicesAll = new Set<string>();
+  const uniqueDevicesWeb = new Set<string>();
+  const uniqueDevicesApp = new Set<string>();
+  let righeWeb = 0;
+  let righeApp = 0;
+
+  for (const r of rows) {
+    const key = `${r.marketing_id}|${r.canale}`;
+    uniqueDevicesAll.add(key);
+    if (r.canale === 'web') {
+      uniqueDevicesWeb.add(r.marketing_id);
+      righeWeb++;
+    } else if (r.canale === 'app') {
+      uniqueDevicesApp.add(r.marketing_id);
+      righeApp++;
+    }
+  }
+
+  return {
+    idValidi: uniqueDevicesAll.size,
+    righeElaborate: rows.length,
+    web: { idValidi: uniqueDevicesWeb.size, righeElaborate: righeWeb },
+    app: { idValidi: uniqueDevicesApp.size, righeElaborate: righeApp },
+  };
+}
+
+/**
+ * Stats CF sospetti. cfSospetti = numero di CF Hash unici con > N contratti.
+ * crossChannel = numero di CF presenti su entrambi i canali (web+app).
+ */
+function computeCfStats(rows: SuspectRow[]) {
+  const cfCanali = new Map<string, Set<string>>();
+  let righeWeb = 0;
+  let righeApp = 0;
+
+  for (const r of rows) {
+    if (!r.cf) continue;
+    if (!cfCanali.has(r.cf)) cfCanali.set(r.cf, new Set());
+    cfCanali.get(r.cf)!.add(r.canale);
+    if (r.canale === 'web') righeWeb++;
+    else if (r.canale === 'app') righeApp++;
+  }
+
+  let crossChannel = 0;
+  let cfWeb = 0;
+  let cfApp = 0;
+  for (const canali of cfCanali.values()) {
+    if (canali.size > 1) crossChannel++;
+    if (canali.has('web')) cfWeb++;
+    if (canali.has('app')) cfApp++;
+  }
+
+  return {
+    cfSospetti: cfCanali.size,
+    righeElaborate: rows.length,
+    crossChannel,
+    web: { cfSospetti: cfWeb, righeElaborate: righeWeb },
+    app: { cfSospetti: cfApp, righeElaborate: righeApp },
+  };
+}
+
 serve(async (req) => {
   const startTime = Date.now();
   const timestamp = new Date().toISOString();
   const outputFile = `output_bisettimanale_${timestamp.split("T")[0]}.csv`;
 
-  // Leggi parametri dal body
   const { isCron, skipEmail } = await parseRequestBody(req);
 
-  let inputFileWeb = "";
-  let inputFileApp = "";
+  console.log("🚀 INIZIO ELABORAZIONE BI-SETTIMANALE (DB-based)");
+  console.log(`🔧 Soglia: > ${N_MINIMO} contratti (>= ${N_MINIMO + 1}) — ultimi 7 giorni`);
+  if (skipEmail) console.log("ℹ️ Modalità TEST: email disabilitata");
+  console.log(`📡 Trigger: ${isCron ? "CRON" : "MANUAL"}`);
+
+  // 1. LOG START → ottieni run_id
+  const runId = await salvaLogDBStart(supabase, {
+    timestamp,
+    file_input: "",
+    file_output: outputFile,
+  });
 
   const log = {
     timestamp,
-    status: "inizio",
+    status: "errore",
     file_input: "",
     file_output: outputFile,
     id_validi: 0,
     righe_elaborate: 0,
-    tipo: "bisettimanale",
+    errore: null as string | null,
   };
 
   try {
-    console.log("🚀 INIZIO ELABORAZIONE BI-SETTIMANALE (WEB + APP)");
-    console.log(`🔧 Config: Soglia >= ${N_MINIMO + 1} contratti (ultimi 7 giorni)`);
-    if (skipEmail) {
-      console.log("ℹ️ Modalità TEST: Email disabilitata (skip_email=true)");
-    }
-    console.log(`📡 Request type: ${isCron ? "CRON" : "MANUAL TEST"}`);
-
-    // Cleanup storico estrazioni > 30gg (non bloccante)
+    // 2. Cleanup storico estrazioni > 30gg
     await cleanupFrodiEstrazioni(supabase);
 
-    // ============================================
-    // STEP 1: Ricerca file CSV per entrambi i canali
-    // ============================================
-    console.log(`\n[1/5] Ricerca file WEB e APP...`);
-    inputFileWeb = await trovaCsvPerCanale(gcsBucket, gcsKeyJson, 'web') || "";
-    inputFileApp = await trovaCsvPerCanale(gcsBucket, gcsKeyJson, 'app') || "";
+    // 3. INGESTION per canale (in parallelo, isolato per tolleranza)
+    console.log("\n[1/4] Ingestion web + app...");
+    const [web, app] = await Promise.all([
+      ingestChannel('web', runId),
+      ingestChannel('app', runId),
+    ]);
 
-    if (!inputFileWeb && !inputFileApp) {
-      throw new Error("Nessun file CSV trovato per WEB o APP. Assicurati che i file inizino con 'input_7days_web_' o 'input_7days_app_'");
+    if (!web.file && !app.file) {
+      throw new Error("Nessun file CSV trovato per WEB o APP");
     }
 
-    const inputFiles: string[] = [];
-    if (inputFileWeb) inputFiles.push(inputFileWeb);
-    if (inputFileApp) inputFiles.push(inputFileApp);
+    const inputFiles = [web.file, app.file].filter(Boolean);
     log.file_input = inputFiles.join(" | ");
 
-    console.log(`✓ File trovati: ${inputFiles.length}`);
-    if (inputFileWeb) console.log(`  - WEB: ${inputFileWeb}`);
-    if (inputFileApp) console.log(`  - APP: ${inputFileApp}`);
-
-    // ============================================
-    // STEP 2: Lettura file da GCS
-    // ============================================
-    console.log(`[2/5] Lettura file...`);
-    let contenutoCsvWeb = "";
-    let contenutoCsvApp = "";
-
-    if (inputFileWeb) {
-      contenutoCsvWeb = await leggiDaGCS(gcsBucket, inputFileWeb, gcsKeyJson);
-    }
-    if (inputFileApp) {
-      contenutoCsvApp = await leggiDaGCS(gcsBucket, inputFileApp, gcsKeyJson);
+    // 4. Determina extraction_date di riferimento (web e app coincidono in pratica)
+    const extractionDate = web.extractionDate || app.extractionDate;
+    if (!extractionDate) {
+      throw new Error("Impossibile determinare extraction_date dai file");
     }
 
-    // ============================================
-    // STEP 3: Filtraggio (>= N_MINIMO+1 contratti, con campi geo) per ogni canale
-    // ============================================
-    console.log(`[3/5] Filtraggio (NO deduplicazione)...`);
+    // 5. ANALISI via 2 SQL function in parallelo (device + cf)
+    console.log(`\n[2/4] Analisi SQL su extraction_date=${extractionDate}...`);
+    const canaliPresenti = [web.file && 'web', app.file && 'app'].filter(Boolean) as string[];
 
-    // Stats per canale
-    let statsWeb = { idValidi: 0, righeElaborate: 0 };
-    let statsApp = { idValidi: 0, righeElaborate: 0 };
-    let combinedContent = "";
-    let headerSet = false;
+    const [deviceRes, cfRes] = await Promise.all([
+      supabase.rpc('frodi_get_suspect_devices', {
+        p_extraction_date: extractionDate,
+        p_min_contratti: N_MINIMO,
+        p_canali: canaliPresenti,
+      }),
+      supabase.rpc('frodi_get_suspect_cf', {
+        p_extraction_date: extractionDate,
+        p_min_contratti: N_MINIMO,
+        p_canali: canaliPresenti,
+      }),
+    ]);
+    if (deviceRes.error) throw new Error(`SQL device error: ${deviceRes.error.message}`);
+    if (cfRes.error) throw new Error(`SQL cf error: ${cfRes.error.message}`);
 
-    // Elabora WEB
-    if (contenutoCsvWeb) {
-      console.log(`\n📊 Elaborazione WEB...`);
-      const filteredWeb = filtraCSVBisettimanale(contenutoCsvWeb, N_MINIMO, 'web');
-      statsWeb = filteredWeb.stats;
+    const deviceRows: SuspectRow[] = deviceRes.data || [];
+    const cfRows: SuspectRow[] = cfRes.data || [];
+    const deviceStats = computeStats(deviceRows);
+    const cfStats = computeCfStats(cfRows);
+    const combinedStats = { ...deviceStats, cf: cfStats };
 
-      if (filteredWeb.stats.righeElaborate > 0) {
-        const webLines = filteredWeb.contenuto.split("\n");
-        combinedContent = webLines.join("\n"); // Include header con colonna Canale
-        headerSet = true;
-      }
+    console.log(`✓ Device sospetti: ${deviceStats.idValidi} (web=${deviceStats.web.idValidi}, app=${deviceStats.app.idValidi}), ${deviceStats.righeElaborate} righe`);
+    console.log(`✓ CF sospetti: ${cfStats.cfSospetti} (cross-canale=${cfStats.crossChannel}), ${cfStats.righeElaborate} righe`);
 
-      try {
-        await saveFrodiEstrazioni(
-          supabase,
-          filteredWeb.righeAll,
-          'web',
-          extractionDateFromFilename(inputFileWeb),
-          inputFileWeb,
-        );
-      } catch (err) {
-        console.warn("⚠️ saveFrodiEstrazioni web fallito:", (err as Error).message);
-      }
-    }
-
-    // Elabora APP
-    if (contenutoCsvApp) {
-      console.log(`\n📊 Elaborazione APP...`);
-      const filteredApp = filtraCSVBisettimanale(contenutoCsvApp, N_MINIMO, 'app');
-      statsApp = filteredApp.stats;
-
-      if (filteredApp.stats.righeElaborate > 0) {
-        const appLines = filteredApp.contenuto.split("\n");
-        if (headerSet) {
-          // Skip header (prima riga) se già presente
-          combinedContent += "\n" + appLines.slice(1).join("\n");
-        } else {
-          combinedContent = appLines.join("\n");
-          headerSet = true;
-        }
-      }
-
-      try {
-        await saveFrodiEstrazioni(
-          supabase,
-          filteredApp.righeAll,
-          'app',
-          extractionDateFromFilename(inputFileApp),
-          inputFileApp,
-        );
-      } catch (err) {
-        console.warn("⚠️ saveFrodiEstrazioni app fallito:", (err as Error).message);
-      }
-    }
-
-    // Stats combinate con dettaglio per canale
-    const stats = {
-      idValidi: statsWeb.idValidi + statsApp.idValidi,
-      righeElaborate: statsWeb.righeElaborate + statsApp.righeElaborate,
-      web: statsWeb,
-      app: statsApp
-    };
-    const filteredResult = { contenuto: combinedContent, stats };
-
-    if (emailRecipients.length === 0) {
-      throw new Error("EMAIL_RECIPIENTS non configurato");
-    }
-
-    // ============================================
-    // STEP 4: Estrazione date range dal filename
-    // ============================================
-    console.log(`[4/5] Estrazione date dal filename...`);
-    // Usa il primo file disponibile per estrarre il date range
-    const filePerDate = inputFileWeb || inputFileApp;
-    const dateRange = extractDateRangeFromFilename(filePerDate);
+    // 6. Date range dal filename per email
+    console.log("[3/4] Estrazione date range...");
+    const dateRange = extractDateRangeFromFilename(web.file || app.file);
     console.log(`✓ Date range: "${dateRange}"`);
 
-    // ============================================
-    // VERIFICA: Contratti validi?
-    // ============================================
-    if (stats.idValidi === 0) {
-      console.log("✅ Nessun contratto fraudolento rilevato!");
+    const totaleSospetti = deviceStats.idValidi + cfStats.cfSospetti;
+
+    // 7. NESSUN SOSPETTO (né device né cf) → email "tutto ok" + log + return
+    if (totaleSospetti === 0) {
+      console.log("✅ Nessun sospetto (device + cf)");
 
       log.status = "completato";
       log.id_validi = 0;
       log.righe_elaborate = 0;
 
-      if (!skipEmail) {
+      if (!skipEmail && emailRecipients.length > 0) {
         await inviaEmailResend(
-          emailRecipients,
-          stats,
-          "nessun_sospetto",
-          "",
-          resendApiKey,
-          emailSender,
-          dateRange,
-          N_MINIMO
+          emailRecipients, combinedStats, "nessun_sospetto", "",
+          resendApiKey, emailSender, dateRange, N_MINIMO,
         );
         console.log("✓ Email inviata");
-      } else {
-        console.log("⚠️ Email skippata (modalità TEST)");
+      } else if (skipEmail) {
+        console.log("⚠️ Email skippata (TEST)");
       }
 
-      await salvaLogDB(supabase, log);
+      await salvaLogDBUpdate(supabase, runId, log);
 
       const elapsed = Date.now() - startTime;
       console.log(`\n✅ COMPLETATO in ${elapsed}ms (NESSUN SOSPETTO)\n`);
 
-      if (isCron) {
-        return new Response(
-          JSON.stringify({
-            status: "success",
-            id_validi: 0,
-            message: "OK - Nessun sospetto",
-          }),
-          {
-            headers: { "Content-Type": "application/json" },
-            status: 200,
-          }
-        );
-      } else {
-        return new Response(
-          JSON.stringify({
-            status: "success",
-            message: "Elaborazione completata - Nessun contratto fraudolento rilevato",
-            stats,
-            elapsed_ms: elapsed,
-            date_range: dateRange,
-            tipo: "bisettimanale",
-          }),
-          {
-            headers: { "Content-Type": "application/json" },
-            status: 200,
-          }
-        );
-      }
+      return jsonOk({
+        status: "success",
+        run_id: runId,
+        message: "Nessun sospetto",
+        stats: combinedStats,
+        elapsed_ms: elapsed,
+        date_range: dateRange,
+        tipo: "bisettimanale",
+      });
     }
 
-    // ============================================
-    // STEP 5: Salvataggio file e invio email
-    // ============================================
-    console.log(`[5/5] Salvataggio file e invio email...`);
-
+    // 8. CSV unificato + email
+    console.log("[4/4] Build CSV unificato + invio email...");
+    const csvContent = buildCsvUnified(deviceRows, cfRows);
     const fileUrl = await salvaInSupabaseStorage(
-      supabase,
-      "frodi-output",
-      outputFile,
-      filteredResult.contenuto
+      supabase, "frodi-output", outputFile, csvContent,
     );
 
     log.status = "completato";
-    log.id_validi = stats.idValidi;
-    log.righe_elaborate = stats.righeElaborate;
+    log.id_validi = deviceStats.idValidi;
+    log.righe_elaborate = deviceStats.righeElaborate + cfStats.righeElaborate;
 
     if (!skipEmail) {
+      if (emailRecipients.length === 0) {
+        throw new Error("EMAIL_RECIPIENTS non configurato");
+      }
       await inviaEmailResend(
-        emailRecipients,
-        stats,
-        outputFile,
-        fileUrl,
-        resendApiKey,
-        emailSender,
-        dateRange,
-        N_MINIMO
+        emailRecipients, combinedStats, outputFile, fileUrl,
+        resendApiKey, emailSender, dateRange, N_MINIMO,
       );
       console.log("✓ Email inviata");
     } else {
-      console.log("⚠️ Email skippata (modalità TEST)");
-      console.log(`ℹ️ File disponibile: ${fileUrl}`);
+      console.log("⚠️ Email skippata (TEST)");
+      console.log(`ℹ️ File: ${fileUrl}`);
     }
 
-    await salvaLogDB(supabase, log);
+    await salvaLogDBUpdate(supabase, runId, log);
 
     const elapsed = Date.now() - startTime;
     console.log(`\n✅ COMPLETATO in ${elapsed}ms\n`);
 
-    // Response
-    if (isCron) {
-      return new Response(
-        JSON.stringify({
-          status: "success",
-          id_validi: stats.idValidi,
-          righe_elaborate: stats.righeElaborate,
-          elapsed_ms: elapsed,
-        }),
-        {
-          headers: { "Content-Type": "application/json" },
-          status: 200,
-        }
-      );
-    } else {
-      return new Response(
-        JSON.stringify({
-          status: "success",
-          file_input_web: inputFileWeb || null,
-          file_input_app: inputFileApp || null,
-          file_output: outputFile,
-          stats: {
-            totale: {
-              idValidi: stats.idValidi,
-              righeElaborate: stats.righeElaborate
-            },
-            web: stats.web,
-            app: stats.app
-          },
-          file_url: fileUrl,
-          elapsed_ms: elapsed,
-          date_range: dateRange,
-          tipo: "bisettimanale",
-        }),
-        {
-          headers: { "Content-Type": "application/json" },
-          status: 200,
-        }
-      );
-    }
+    return jsonOk({
+      status: "success",
+      run_id: runId,
+      file_input_web: web.file || null,
+      file_input_app: app.file || null,
+      file_output: outputFile,
+      stats: {
+        totale: {
+          idValidi: deviceStats.idValidi,
+          righeElaborate: deviceStats.righeElaborate,
+          cfSospetti: cfStats.cfSospetti,
+          righeCf: cfStats.righeElaborate,
+          crossChannelCf: cfStats.crossChannel,
+        },
+        web: deviceStats.web,
+        app: deviceStats.app,
+        cf: cfStats,
+      },
+      file_url: fileUrl,
+      elapsed_ms: elapsed,
+      date_range: dateRange,
+      tipo: "bisettimanale",
+    });
   } catch (error) {
     console.error("❌ ERRORE:", error);
-
-    log.status = "errore";
     log.errore = (error as Error).message;
-    await salvaLogDB(supabase, log);
+    await salvaLogDBUpdate(supabase, runId, log);
 
     return new Response(
       JSON.stringify({
         status: "error",
+        run_id: runId,
         message: (error as Error).message,
         elapsed_ms: Date.now() - startTime,
       }),
-      {
-        headers: { "Content-Type": "application/json" },
-        status: 500,
-      }
+      { headers: { "Content-Type": "application/json" }, status: 500 },
     );
   }
 });
+
+function jsonOk(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    headers: { "Content-Type": "application/json" },
+    status: 200,
+  });
+}

@@ -102,8 +102,11 @@ function extractDateRangeFromFilename(filename) {
     // Formatta il periodo se disponibile
     const periodoText = dateRange ? `\nPeriodo: ${dateRange}` : "";
     const sogliaText = `Soglia applicata: >= ${nMinimo + 1} contratti`;
-    if (stats.idValidi === 0) {
-      // ✅ NESSUN SOSPETTO
+    const cfSospetti = stats.cf?.cfSospetti || 0;
+    const totaleSospetti = stats.idValidi + cfSospetti;
+
+    if (totaleSospetti === 0) {
+      // ✅ NESSUN SOSPETTO (né device né cf)
       console.log("✅ Nessun contratto fraudolento rilevato");
       corpo = `Ciao,
 
@@ -117,34 +120,46 @@ Cordiali saluti,
 Team Digital Channels`;
       subject = dateRange ? `Analisi Contratti - Nessun Contratto Sospetto ✅ (${dateRange})` : `Analisi Contratti - Nessun Contratto Sospetto ✅`;
     } else {
-      // ⚠️ SOSPETTI RILEVATI
-      console.log(`⚠️ ${stats.idValidi} ID sospetti rilevati`);
+      // ⚠️ SOSPETTI RILEVATI (device e/o cf)
+      console.log(`⚠️ ${stats.idValidi} device sospetti, ${cfSospetti} CF sospetti`);
 
-      // Costruisci dettaglio per canale se disponibile
-      let dettaglioCanali = "";
-      if (stats.web || stats.app) {
-        dettaglioCanali = "\n\nDETTAGLIO PER CANALE:";
-        if (stats.web && (stats.web.idValidi > 0 || stats.web.righeElaborate > 0)) {
-          dettaglioCanali += `\n🌐 WEB:
-   - ID sospetti: ${stats.web.idValidi}
-   - Contratti: ${stats.web.righeElaborate}`;
+      // Sezione device per canale
+      let sezioneDevice = `\n📊 SOSPETTI PER DEVICE (TOTALE):
+- ID Device sospetti: ${stats.idValidi}
+- Contratti coinvolti: ${stats.righeElaborate}`;
+      if (stats.web && (stats.web.idValidi > 0 || stats.web.righeElaborate > 0)) {
+        sezioneDevice += `\n   🌐 WEB: ${stats.web.idValidi} ID, ${stats.web.righeElaborate} contratti`;
+      }
+      if (stats.app && (stats.app.idValidi > 0 || stats.app.righeElaborate > 0)) {
+        sezioneDevice += `\n   📲 APP: ${stats.app.idValidi} ID, ${stats.app.righeElaborate} contratti`;
+      }
+
+      // Sezione CF
+      let sezioneCf = "";
+      if (stats.cf && cfSospetti > 0) {
+        const crossText = stats.cf.crossChannel > 0
+          ? ` (di cui ${stats.cf.crossChannel} cross-canale web+app)`
+          : "";
+        sezioneCf = `\n\n📊 SOSPETTI PER CF (TOTALE):
+- CF Hash sospetti: ${cfSospetti}${crossText}
+- Contratti coinvolti: ${stats.cf.righeElaborate}`;
+        if (stats.cf.web && (stats.cf.web.cfSospetti > 0 || stats.cf.web.righeElaborate > 0)) {
+          sezioneCf += `\n   🌐 WEB: ${stats.cf.web.cfSospetti} CF, ${stats.cf.web.righeElaborate} contratti`;
         }
-        if (stats.app && (stats.app.idValidi > 0 || stats.app.righeElaborate > 0)) {
-          dettaglioCanali += `\n📲 APP:
-   - ID sospetti: ${stats.app.idValidi}
-   - Contratti: ${stats.app.righeElaborate}`;
+        if (stats.cf.app && (stats.cf.app.cfSospetti > 0 || stats.cf.app.righeElaborate > 0)) {
+          sezioneCf += `\n   📲 APP: ${stats.cf.app.cfSospetti} CF, ${stats.cf.app.righeElaborate} contratti`;
         }
       }
 
+      const notaFile = `\n\nIl file allegato contiene entrambi i tipi di sospetti, distinti dalla colonna "Tipo Sospetto" (device | cf). Il "CF Hash" è la chiave di clustering: righe con lo stesso CF Hash appartengono alla stessa persona.`;
+
       corpo = `Ciao,
 
-trovate allegato il file con l'estrazione degli ultimi ID e contratti sospetti rilevati.${periodoText}
+trovate allegato il file con l'estrazione degli ID e contratti sospetti rilevati.${periodoText}
 ${sogliaText}
+${sezioneDevice}${sezioneCf}
 
-📊 STATISTICHE ELABORAZIONE (TOTALE):
-- ID sospetti rilevati: ${stats.idValidi}
-- Possibili Contratti fraudolenti: ${stats.righeElaborate}
-- File: ${fileOutput}${dettaglioCanali}
+- File: ${fileOutput}${notaFile}
 
 Cordiali saluti,
 Team Digital Channels`;
