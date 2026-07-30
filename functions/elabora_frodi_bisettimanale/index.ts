@@ -23,10 +23,12 @@ const resendApiKey = Deno.env.get("RESEND_API_KEY")!;
 const emailSender = Deno.env.get("EMAIL_SENDER")!;
 const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!
   .split(",")
-  .filter((e) => e.trim());
+  .map((e) => e.trim())
+  .filter((e) => e);
 
 // Soglia: contratti.size > N_MINIMO  →  effettiva >= N_MINIMO+1
-const N_MINIMO = 2;
+// N_MINIMO=1 → flagga device/CF con >= 2 contratti
+const N_MINIMO = 1;
 
 const supabase = createClient(sbUrl, sbServiceRoleKey);
 
@@ -267,6 +269,36 @@ serve(async (req) => {
     console.log(`✓ Device sospetti: ${deviceStats.idValidi} (web=${deviceStats.web.idValidi}, app=${deviceStats.app.idValidi}), ${deviceStats.righeElaborate} righe`);
     console.log(`✓ CF sospetti: ${cfStats.cfSospetti} (cross-canale=${cfStats.crossChannel}), ${cfStats.righeElaborate} righe`);
 
+    // 5b. ANALISI STORICA rolling 30gg — intercetta sospetti distribuiti su più estrazioni
+    console.log(`\n[2b/4] Analisi storica rolling 30gg...`);
+    const [deviceRollingRes, cfRollingRes] = await Promise.all([
+      supabase.rpc('frodi_get_suspect_devices_rolling', {
+        p_min_contratti: N_MINIMO,
+        p_canali: canaliPresenti,
+      }),
+      supabase.rpc('frodi_get_suspect_cf_rolling', {
+        p_min_contratti: N_MINIMO,
+        p_canali: canaliPresenti,
+      }),
+    ]);
+    if (deviceRollingRes.error) throw new Error(`SQL device rolling error: ${deviceRollingRes.error.message}`);
+    if (cfRollingRes.error) throw new Error(`SQL cf rolling error: ${cfRollingRes.error.message}`);
+
+    // Mantieni solo i nuovi sospetti non già presenti nell'estrazione corrente
+    const currentDeviceKeys = new Set(deviceRows.map(r => `${r.marketing_id}|${r.canale}`));
+    const currentCfKeys = new Set(cfRows.map(r => r.cf).filter(Boolean));
+
+    const newDeviceRows: SuspectRow[] = (deviceRollingRes.data || [])
+      .filter((r: SuspectRow) => !currentDeviceKeys.has(`${r.marketing_id}|${r.canale}`));
+    const newCfRows: SuspectRow[] = (cfRollingRes.data || [])
+      .filter((r: SuspectRow) => r.cf && !currentCfKeys.has(r.cf));
+
+    const storicoDeviceStats = computeStats(newDeviceRows);
+    const storicoCfStats = computeCfStats(newCfRows);
+    const hasStorico = newDeviceRows.length > 0 || newCfRows.length > 0;
+
+    console.log(`✓ Storico nuovi device: ${storicoDeviceStats.idValidi}, nuovi CF: ${storicoCfStats.cfSospetti}`);
+
     // 6. Date range dal filename per email
     console.log("[3/4] Estrazione date range...");
     const dateRange = extractDateRangeFromFilename(web.file || app.file);
@@ -274,9 +306,9 @@ serve(async (req) => {
 
     const totaleSospetti = deviceStats.idValidi + cfStats.cfSospetti;
 
-    // 7. NESSUN SOSPETTO (né device né cf) → email "tutto ok" + log + return
-    if (totaleSospetti === 0) {
-      console.log("✅ Nessun sospetto (device + cf)");
+    // 7. NESSUN SOSPETTO (né corrente né storico) → email "tutto ok" + log + return
+    if (totaleSospetti === 0 && !hasStorico) {
+      console.log("✅ Nessun sospetto (device + cf, corrente + storico)");
 
       log.status = "completato";
       log.id_validi = 0;
@@ -308,29 +340,53 @@ serve(async (req) => {
       });
     }
 
-    // 8. CSV unificato + email
-    console.log("[4/4] Build CSV unificato + invio email...");
-    const csvContent = buildCsvUnified(deviceRows, cfRows);
-    const fileUrl = await salvaInSupabaseStorage(
-      supabase, "frodi-output", outputFile, csvContent,
-    );
+    // 8. CSV unificato (corrente) + eventuale CSV storico + email
+    console.log("[4/4] Build CSV + invio email...");
+
+    // File corrente (solo se ci sono sospetti nell'estrazione attuale)
+    let fileUrl = "";
+    if (totaleSospetti > 0) {
+      const csvContent = buildCsvUnified(deviceRows, cfRows);
+      fileUrl = await salvaInSupabaseStorage(
+        supabase, "frodi-output", outputFile, csvContent,
+      );
+    }
+
+    // File storico (solo se ci sono nuovi sospetti dallo storico 30gg)
+    const storicoOutputFile = `output_storico_bisettimanale_${timestamp.split("T")[0]}.csv`;
+    let storicoFileUrl = "";
+    if (hasStorico) {
+      const storicoCsvContent = buildCsvUnified(newDeviceRows, newCfRows);
+      storicoFileUrl = await salvaInSupabaseStorage(
+        supabase, "frodi-output", storicoOutputFile, storicoCsvContent,
+      );
+      console.log(`✓ File storico salvato: ${storicoOutputFile}`);
+    }
 
     log.status = "completato";
     log.id_validi = deviceStats.idValidi;
     log.righe_elaborate = deviceStats.righeElaborate + cfStats.righeElaborate;
+
+    const storicoOpts = hasStorico ? {
+      fileOutput: storicoOutputFile,
+      fileUrl: storicoFileUrl,
+      deviceStats: storicoDeviceStats,
+      cfStats: storicoCfStats,
+    } : null;
 
     if (!skipEmail) {
       if (emailRecipients.length === 0) {
         throw new Error("EMAIL_RECIPIENTS non configurato");
       }
       await inviaEmailResend(
-        emailRecipients, combinedStats, outputFile, fileUrl,
-        resendApiKey, emailSender, dateRange, N_MINIMO,
+        emailRecipients, combinedStats, totaleSospetti > 0 ? outputFile : "nessun_sospetto", fileUrl,
+        resendApiKey, emailSender, dateRange, N_MINIMO, storicoOpts,
       );
       console.log("✓ Email inviata");
     } else {
       console.log("⚠️ Email skippata (TEST)");
-      console.log(`ℹ️ File: ${fileUrl}`);
+      if (fileUrl) console.log(`ℹ️ File corrente: ${fileUrl}`);
+      if (storicoFileUrl) console.log(`ℹ️ File storico: ${storicoFileUrl}`);
     }
 
     await salvaLogDBUpdate(supabase, runId, log);
@@ -343,7 +399,8 @@ serve(async (req) => {
       run_id: runId,
       file_input_web: web.file || null,
       file_input_app: app.file || null,
-      file_output: outputFile,
+      file_output: totaleSospetti > 0 ? outputFile : null,
+      file_output_storico: hasStorico ? storicoOutputFile : null,
       stats: {
         totale: {
           idValidi: deviceStats.idValidi,
@@ -355,8 +412,14 @@ serve(async (req) => {
         web: deviceStats.web,
         app: deviceStats.app,
         cf: cfStats,
+        storico: hasStorico ? {
+          deviceIdValidi: storicoDeviceStats.idValidi,
+          deviceRighe: storicoDeviceStats.righeElaborate,
+          cfSospetti: storicoCfStats.cfSospetti,
+        } : null,
       },
-      file_url: fileUrl,
+      file_url: fileUrl || null,
+      file_url_storico: storicoFileUrl || null,
       elapsed_ms: elapsed,
       date_range: dateRange,
       tipo: "bisettimanale",

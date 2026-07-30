@@ -16,7 +16,7 @@ const gcsBucket = Deno.env.get("GCS_BUCKET")!;
 const gcsKeyJson = Deno.env.get("GCS_KEY_JSON")!;
 const resendApiKey = Deno.env.get("RESEND_API_KEY")!;
 const emailSender = Deno.env.get("EMAIL_SENDER")!;
-const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").filter((e) => e.trim());
+const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").map((e) => e.trim()).filter((e) => e);
 const supabase = createClient(sbUrl, sbServiceRoleKey);
 
 const CHUNK_SIZE = 10000; // Process 10,000 rows per invocation (optimized for 2-sec CPU limit)

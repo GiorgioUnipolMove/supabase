@@ -17,7 +17,7 @@ const gcsKeyJson = Deno.env.get("GCS_KEY_JSON");
 const resendApiKey = Deno.env.get("RESEND_API_KEY");
 const emailSender = Deno.env.get("EMAIL_SENDER");
 const nMinimo = parseInt(Deno.env.get("N_MINIMO", "2"));
-const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS", "").split(",").filter((e)=>e.trim());
+const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS", "").split(",").map((e)=>e.trim()).filter((e)=>e);
 // Feature flag per deduplicazione
 const DEDUPLICATION_ENABLED = Deno.env.get("DEDUPLICATION_ENABLED", "true") === "true";
 const supabase = createClient(sbUrl, sbServiceRoleKey);

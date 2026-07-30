@@ -18,9 +18,9 @@ const gcsBucket = Deno.env.get("GCS_BUCKET")!;
 const gcsKeyJson = Deno.env.get("GCS_KEY_JSON")!;
 const resendApiKey = Deno.env.get("RESEND_API_KEY")!;
 const emailSender = Deno.env.get("EMAIL_SENDER")!;
-const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").filter((
+const emailRecipients = Deno.env.get("EMAIL_RECIPIENTS")!.split(",").map((
   e,
-) => e.trim());
+) => e.trim()).filter((e) => e);
 const supabase = createClient(sbUrl, sbServiceRoleKey);
 
 const CHUNK_SIZE = 2500;

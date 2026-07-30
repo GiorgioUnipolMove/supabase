@@ -36,11 +36,15 @@ Output: Email (Resend) + GCS Storage
 ### 2. `elabora_frodi_bisettimanale` — Analisi bi-settimanale (7 giorni)
 - **Frequenza:** 2x settimana (lunedì/giovedì, via cron-job.org)
 - **Sorgente:** File `input_7days_web_*` e `input_7days_app_*` da GCS
-- **Soglia:** `N_MINIMO` hardcoded in `index.ts` (attualmente `= 2`, soglia effettiva `>= N_MINIMO+1`)
+- **Soglia:** `N_MINIMO` hardcoded in `index.ts` (attualmente `= 1`, soglia effettiva `>= N_MINIMO+1` = `>= 2`)
 - **Canali:** Web + App elaborati separatamente, output unificato
 - **Deduplicazione:** NO (ogni estrazione è indipendente)
 - **Campi extra:** Include geo (Countries, States, Cities)
-- **Output:** Email con allegato + statistiche per canale
+- **Analisi storica rolling:** Dopo l'analisi corrente (7gg), interroga `frodi_estrazioni` su tutta la finestra 30gg via `frodi_get_suspect_devices_rolling` e `frodi_get_suspect_cf_rolling` (contratti deduplicati cross-date). Intercetta device/CF che distribuiscono i contratti su più estrazioni, mai sopra soglia singolarmente ma sospetti in cumulato
+- **Output:** Email con fino a 2 allegati:
+  - `output_bisettimanale_*.csv` — sospetti estrazione corrente (se presenti)
+  - `output_storico_bisettimanale_*.csv` — nuovi sospetti solo da storico 30gg (se presenti, non già nel corrente)
+  - Se nessun sospetto in entrambe le analisi → email "tutto ok" senza allegati
 
 ### 3. `elabora_frodi_storico` — Elaborazione storico bulk
 - **Frequenza:** On-demand
@@ -141,7 +145,7 @@ contratti.size > N_MINIMO  →  soglia effettiva >= N_MINIMO + 1
 | Funzione | N_MINIMO attuale | Soglia effettiva | Dove cambiarlo |
 |---|---|---|---|
 | `elabora_frodi_gcs` | env var `N_MINIMO` (default 2) | >= 3 | Env var su Supabase |
-| `elabora_frodi_bisettimanale` | `const N_MINIMO = 2` in `index.ts:22` | >= 3 | `index.ts` riga 22 |
+| `elabora_frodi_bisettimanale` | `const N_MINIMO = 1` in `index.ts:29` | >= 2 | `index.ts` riga 29 |
 | `elabora_frodi_storico` | parametro funzione DB | variabile | Chiamata a `crea_output_storico_filtrato` |
 
 ---
@@ -203,3 +207,7 @@ DEDUPLICATION_ENABLED         # Solo elabora_frodi_gcs
 | 2026-04-27 | Aggiunta colonna `cf` (evar149) a `frodi_estrazioni` + parsing in bisettimanale, daily e backfill. Match keyword: `evar149` / `user cf` (app) / `user fiscal code` (web). Output email/CSV invariato — CF resta in DB per future analisi parallele device/CF | DB + bisettimanale + gcs + backfill |
 | 2026-04-27 | Refactor bisettimanale a flow DB-based: analisi spostata da TS in-memory a SQL function `frodi_get_suspect_devices(p_extraction_date, p_min_contratti, p_canali[])`. Aggiunti: log start/update con `run_id` propagato a `frodi_estrazioni.run_id`, ingestion per-canale isolata in try/catch, stats calcolate dal result set SQL. Output email/CSV byte-per-byte identico al pre-refactor. `filtraCSVBisettimanale` deprecato (rimuovere dopo 2026-05-15) | DB + bisettimanale |
 | 2026-04-27 | Aggiunta analisi cluster CF nella bisettimanale: nuova SQL function `frodi_get_suspect_cf(p_extraction_date, p_min_contratti, p_canali[])` (raggruppa per cf, anche cross-canale web+app). CSV output unificato con colonne `Marketing Cloud ID, Telepedaggio Contratto, Canale, CF Hash, Countries, States, Cities, Tipo Sospetto` (device \| cf). Email con due sezioni stats (device + CF) | DB + bisettimanale |
+| 2026-05-19 | Aggiunta analisi storica rolling 30gg in bisettimanale: nuove SQL function `frodi_get_suspect_devices_rolling` e `frodi_get_suspect_cf_rolling` (contratti deduplicati cross-data, intera finestra `frodi_estrazioni`). Se emergono nuovi sospetti non presenti nell'estrazione corrente: secondo CSV allegato `output_storico_bisettimanale_YYYY-MM-DD.csv` + sezione aggiuntiva nell'email. Se storico coincide con corrente: email standard invariata | DB + bisettimanale |
+| 2026-06-17 | Abbassata soglia bisettimanale da `>= 3` a `>= 2` contratti (`N_MINIMO` da 2 a 1 in `index.ts:29`). Si applica a tutte e 4 le analisi (device/cf, corrente/storico rolling) e al testo soglia in email | bisettimanale |
+| 2026-07-30 | Fix parsing `EMAIL_RECIPIENTS`: `.filter(e => e.trim())` non rimuoveva gli spazi (verificava solo la truthiness senza mutare la stringa). Ora `.map(e => e.trim()).filter(e => e)` in tutte le 5 edge function che leggono questa env var | gcs + bisettimanale + storico + storico_combined + lookup |
+| 2026-07-30 | Investigato errore Resend "Domain is not verified" sulla bisettimanale (run 286, 30/7 9:30). Verificati e confermati corretti: `EMAIL_RECIPIENTS`/`EMAIL_SENDER` (digest secrets), API key Resend Full Access, nessun dominio custom registrato, nessun mismatch col destinatario. Retry con payload identico (stessi 2 allegati) pochi minuti dopo (run 287): consegna riuscita. Conclusione: blip transitorio lato piattaforma Resend, non riproducibile, nessuna azione di codice necessaria oltre al fix trimming sopra | bisettimanale |
